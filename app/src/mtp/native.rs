@@ -274,24 +274,24 @@ impl NativeSession {
             .ok_or_else(|| DeviceError::Other("Device library not initialized".into()))
     }
 
-    /// `(major, minor)` version parsed from the firmware string, if readable.
-    /// The Zune reports firmware like `"01.04.00485.00-00425"`; we only care
-    /// about the first two segments.
-    fn firmware_version_tuple(&self) -> Option<(u16, u16)> {
-        parse_firmware_version(self.firmware_version.as_deref()?)
-    }
-
     /// True if the device firmware is recent enough to implement the Zune
     /// metadata DB, acquired-items count, and sync-progress vendor ops.
     /// These were added in firmware 3.0 (Zune software 3.0, Sep 2008).
-    /// Returns `true` when the version can't be parsed so we still attempt
-    /// the ops — some code paths rely on the device's `DeviceRejected`
-    /// reply to tell us to fall back.
+    ///
+    /// Plain-MTP sessions always return `false`: the MTPZ trust handshake these
+    /// vendor ops ride alongside only succeeds on firmware 3.0+, so a plain
+    /// session is by definition an older (v1.0-class) device that never
+    /// implemented them. Crucially, such a device does not always *reject*
+    /// an unknown vendor op with `0x2005` — a v1.0/homebrew MTP responder can
+    /// instead wedge its state machine waiting on an op it doesn't recognise,
+    /// hanging the device shell until a physical replug (it stays stuck even
+    /// after USB disconnect). So in plain mode we must never issue them.
+    ///
+    /// In the trusted path a `None` (unreadable) version still returns `true`:
+    /// the handshake succeeded, which already proves the device is 3.0+ and
+    /// will cleanly reject anything it genuinely lacks.
     fn supports_modern_vendor_ops(&self) -> bool {
-        match self.firmware_version_tuple() {
-            Some((major, _)) => major >= 3,
-            None => true,
-        }
+        modern_vendor_ops_supported(self.plain, self.firmware_version.as_deref())
     }
 
     /// Set a log channel for progress messages.
@@ -2449,6 +2449,28 @@ fn parse_firmware_version(raw: &str) -> Option<(u16, u16)> {
     Some((major, minor))
 }
 
+/// Decide whether the Zune firmware-3.0 vendor ops (ZMDB bulk query,
+/// acquired-items count, sync-progress, and the playlist-prop support probe)
+/// may be issued to the connected device.
+///
+/// `plain` mode always returns `false`: those ops shipped with firmware 3.0,
+/// the same floor the MTPZ trust handshake requires, so a plain (untrusted)
+/// session is necessarily an older v1.0-class device that never implemented
+/// them. Such a device may *hang* on an unrecognised vendor op instead of
+/// rejecting it with `0x2005`, wedging the device shell until a physical
+/// replug — so we must not probe. For a trusted session an unreadable version
+/// (`None`) still returns `true`: the completed handshake already proves the
+/// device is 3.0+ and will cleanly reject anything it genuinely lacks.
+fn modern_vendor_ops_supported(plain: bool, firmware_version: Option<&str>) -> bool {
+    if plain {
+        return false;
+    }
+    match firmware_version.and_then(parse_firmware_version) {
+        Some((major, _)) => major >= 3,
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2652,6 +2674,33 @@ mod tests {
     fn sanitize_folder_name_caps_length() {
         let long = "x".repeat(200);
         assert_eq!(sanitize_folder_name(&long).chars().count(), 64);
+    }
+
+    #[test]
+    fn plain_mtp_never_probes_modern_vendor_ops() {
+        // Regression: a plain-MTP (v1.0 / homebrew) Zune hangs on the
+        // firmware-3.0 vendor ops instead of rejecting them, wedging the
+        // device shell. Plain mode must never issue them, regardless of what
+        // (if any) firmware string was read.
+        assert!(!modern_vendor_ops_supported(true, None));
+        assert!(!modern_vendor_ops_supported(
+            true,
+            Some("01.00.00193.00-00000")
+        ));
+        // Even a bogus "3.x" string must not re-enable the ops in plain mode.
+        assert!(!modern_vendor_ops_supported(true, Some("03.10.00000.00")));
+    }
+
+    #[test]
+    fn trusted_session_gates_modern_vendor_ops_on_version() {
+        // Trusted path: handshake succeeded (device is 3.0+), so an unreadable
+        // version optimistically allows the ops; a parsed version decides.
+        assert!(modern_vendor_ops_supported(false, None));
+        assert!(modern_vendor_ops_supported(false, Some("03.00.00000.00")));
+        assert!(!modern_vendor_ops_supported(
+            false,
+            Some("01.04.00485.00-00425")
+        ));
     }
 
     #[test]
