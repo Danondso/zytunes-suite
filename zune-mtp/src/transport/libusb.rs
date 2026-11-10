@@ -224,6 +224,20 @@ impl LibusbTransport {
         super::chunked_write(data, self.max_packet_size as usize, |chunk| {
             match self.handle.write_bulk(self.endpoint_out, chunk, timeout) {
                 Ok(n) => Ok(n),
+                Err(RusbError::Timeout) => {
+                    // A bulk-OUT transfer that runs out the full timeout means
+                    // the device stopped servicing the pipe (seen on v1.0 Zunes
+                    // when the MTP responder wedges partway through a long
+                    // operation walk). It will not recover without a replug, so
+                    // treat it as fatal — mirroring read_with_timeout — instead
+                    // of returning a plain error that the caller retries into
+                    // further stacked 30 s stalls (which froze the TUI on
+                    // connect for 90 s+ before surfacing). Clear both pipes so a
+                    // fresh session after replug starts clean.
+                    let _ = self.handle.clear_halt(self.endpoint_in);
+                    let _ = self.handle.clear_halt(self.endpoint_out);
+                    Err(MtpError::UsbFatal("write_bulk timed out (30s)".to_string()))
+                }
                 Err(e) if is_recoverable_libusb_error(&e) => {
                     // Clear any host-side stall (prior ReadPipe timeouts, cable
                     // jostles, or Zune firmware hiccups can leave the OUT pipe
