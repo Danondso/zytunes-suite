@@ -96,6 +96,16 @@ pub(crate) fn disc_x(t: usize) -> Option<usize> {
     Some(start - (start - end) * slide / span)
 }
 
+/// Where the disc sprite is: flying in for the intro, or, once a rip has
+/// ejected it (`ejected_since` frames ago), the same path played
+/// backwards so it slides out and comes to rest beside the drive.
+pub(crate) fn disc_sprite_x(since_intro: usize, ejected_since: Option<usize>) -> Option<usize> {
+    match ejected_since {
+        Some(t) => disc_x(INTRO_FRAMES.saturating_sub(t)),
+        None => disc_x(since_intro),
+    }
+}
+
 /// A grid of styled cells, flattened to `Line`s for a `Paragraph`.
 struct Canvas {
     cells: Vec<Vec<(char, Style)>>,
@@ -248,7 +258,8 @@ fn drive_canvas(
 
     // Slot contents.
     let ripping = app.cd.rip.is_some();
-    let loaded = since_intro >= INTRO_FRAMES;
+    let ejected_since = disc.ejected_at.map(|f| frame.wrapping_sub(f));
+    let loaded = since_intro >= INTRO_FRAMES && ejected_since.is_none();
     for i in 0..SLOT_W {
         let (ch, style) = if !loaded {
             (' ', dim)
@@ -275,7 +286,11 @@ fn drive_canvas(
     }
 
     // LED and rip spinner.
-    let led = led_state(&disc.phase, ripping, since_intro);
+    let led = if ejected_since.is_some() {
+        Led::Off
+    } else {
+        led_state(&disc.phase, ripping, since_intro)
+    };
     let (glyph, color) = match led {
         Led::Off => ('○', t.dim_text),
         Led::Amber => ('●', LED_AMBER),
@@ -293,7 +308,7 @@ fn drive_canvas(
     }
 
     // The disc, clipped where it has gone behind the drive's wall.
-    if let Some(x0) = disc_x(since_intro) {
+    if let Some(x0) = disc_sprite_x(since_intro, ejected_since) {
         for (dy, row) in DISC.iter().enumerate() {
             for (dx, ch) in row.chars().enumerate() {
                 let x = x0 + dx;
@@ -344,7 +359,24 @@ fn draw_hud(
         .filter(|r| r.status == RowStatus::Done)
         .count();
 
-    let banner: Span<'static> = if since_intro < INTRO_FRAMES {
+    // The rip finished with every track it was asked for: none failed,
+    // and tracks left out of it don't count against it.
+    let rip_complete = app.cd.rip.is_none()
+        && done > 0
+        && !disc
+            .rows
+            .iter()
+            .any(|r| matches!(r.status, RowStatus::Failed(_)));
+    let banner: Span<'static> = if disc.ejected_at.is_some() {
+        Span::styled(
+            if rip_complete {
+                "⏏ DISC EJECTED  ★ RIP COMPLETE ★"
+            } else {
+                "⏏ DISC EJECTED"
+            },
+            t.success().add_modifier(Modifier::BOLD),
+        )
+    } else if since_intro < INTRO_FRAMES {
         Span::styled("▶ LOADING DISC…", accent)
     } else if let Some(rip) = &app.cd.rip {
         Span::styled(
@@ -364,7 +396,7 @@ fn draw_hud(
                     Style::default().fg(t.dim_text)
                 },
             ),
-            DiscPhase::Identified if done == disc.rows.len() && done > 0 => {
+            DiscPhase::Identified if rip_complete => {
                 Span::styled("★ RIP COMPLETE ★", t.success().add_modifier(Modifier::BOLD))
             }
             DiscPhase::Identified => Span::styled(
@@ -397,9 +429,30 @@ fn draw_hud(
         _ => "Unknown album",
     });
     let artist = disc.artist.as_deref().unwrap_or("");
+    // What happens to the disc after a rip: the running rip's own choice,
+    // else the default the import overlay will start from.
+    let dim = Style::default().fg(t.dim_text);
+    let eject_line = if disc.ejected_at.is_some() {
+        Line::raw("")
+    } else if app.cd.rip.is_some() {
+        if disc.eject_after_rip {
+            Line::from(Span::styled("⏏ EJECTS WHEN DONE", accent))
+        } else {
+            Line::from(Span::styled("⏏ STAYS IN WHEN DONE", dim))
+        }
+    } else {
+        Line::from(vec![
+            Span::styled("⏏ AUTO-EJECT ", dim),
+            if app.auto_eject_default {
+                Span::styled("ON", accent)
+            } else {
+                Span::styled("OFF", dim)
+            },
+        ])
+    };
     let lines = vec![
         Line::from(banner),
-        Line::raw(""),
+        eject_line,
         Line::from(Span::styled(
             album.to_owned(),
             t.header().add_modifier(Modifier::BOLD),
@@ -562,6 +615,20 @@ mod tests {
         assert!(xs.windows(2).all(|w| w[1] <= w[0]), "never moves back out");
         assert!(*xs.last().unwrap() < DRIVE_W, "ends inside the drive");
         assert_eq!(disc_x(INTRO_FRAMES), None);
+    }
+
+    #[test]
+    fn an_ejected_disc_slides_back_out_and_rests_beside_the_drive() {
+        let path: Vec<_> = (0..=INTRO_FRAMES)
+            .map(|t| disc_sprite_x(INTRO_FRAMES, Some(t)))
+            .collect();
+        assert_eq!(
+            path[0], None,
+            "still inside the drive at the moment of eject"
+        );
+        let xs: Vec<usize> = path.iter().flatten().copied().collect();
+        assert!(xs.windows(2).all(|w| w[1] >= w[0]), "only moves outward");
+        assert_eq!(disc_sprite_x(INTRO_FRAMES, Some(500)), Some(DRIVE_W + 2));
     }
 
     #[test]

@@ -255,4 +255,29 @@ fn disc_view_flow() {
     assert!(frame.contains("★ DONE"));
     assert!(frame.contains("50%"));
     insta::assert_snapshot!("disc_view_ripping", frame);
+
+    // The rip finishes and auto-ejects: the view stays with the results
+    // while the disc slides back out of the drive.
+    h.push_event(BgEvent::RipEvent(RipEvent::TrackDone {
+        position: 2,
+        track_title: "Level Two".into(),
+        result: RipTrackResult::Ripped,
+    }));
+    h.push_event(BgEvent::RipEvent(RipEvent::Complete {
+        ripped: 2,
+        failed: 0,
+        cancelled: false,
+        ejected: true,
+    }));
+    h.push_event(BgEvent::CdStatus(
+        zytunes::background::CdStatusEvent::NoMedia,
+    ));
+    h.step();
+    for _ in 0..40 {
+        h.tick();
+    }
+    h.step();
+    let frame = h.render();
+    assert!(frame.contains("DISC EJECTED"));
+    insta::assert_snapshot!("disc_view_ejected", frame);
 }
