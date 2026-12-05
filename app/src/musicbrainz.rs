@@ -54,7 +54,8 @@ pub enum MbError {
     /// Resource (disc, recording, release) not found.
     NotFound,
     /// Every attempt at a request failed in a way that could have been
-    /// transient (see [`RetryPolicy`]); `last` is the final attempt's error.
+    /// transient (a 429/502/503/504, a timeout, a refused or dropped
+    /// connection); `last` is the final attempt's error.
     GaveUp { attempts: u32, last: Box<MbError> },
 }
 
