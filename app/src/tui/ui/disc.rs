@@ -1,0 +1,569 @@
+//! The Disc view: the audio CD in the drive, drawn in place of the browser.
+//!
+//! ```text
+//! ╔══════════════════ ░▒▓ AUDIO CD ▓▒░ ═══════════════════╗
+//! ║ ╔════════════════════════════╗   ★ DISC IDENTIFIED ★   ║
+//! ║ ║ ▓▒░ ZY-ROM 52X      ●  ◐   ║                         ║
+//! ║ ║ ┌──────────────────────┐   ║   Abbey Road            ║
+//! ║ ║ │██████████░░░░░░░░░░░░│ ▲   The Beatles  ◖ disc ◗   ║
+//! ║ ║ └──────────────────────┘   ║   TRACKS 17  TIME 47:23 ║
+//! ║ ╚════════════════════════════╝                         ║
+//! ║   #  TITLE                         TIME  STATUS        ║
+//! ║ ► 01 Come Together                 4:20  ★ DONE        ║
+//! ║   02 Something                     3:03  ▓▓▓▓░░░░ 42%  ║
+//! ```
+//!
+//! A disc opened for the first time flies in from the right and slides
+//! into the drive's slot ([`INTRO_FRAMES`]). The drive's LED says where
+//! the disc stands: amber blinking while MusicBrainz is being asked,
+//! green when identified (blinking while ripping), red for an unknown
+//! disc. Everything animates off `App::anim_frame` (20 fps), so a frame
+//! number fully determines a picture.
+
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::Frame;
+
+use crate::app::{App, DiscPhase, DiscRow, DiscSession, RowStatus};
+use crate::theme::Theme;
+
+/// Width of the drive drawing.
+const DRIVE_W: usize = 30;
+/// The drive plus room on its right for the disc to fly in from.
+const CANVAS_W: usize = DRIVE_W + 2 + DISC_W;
+const CANVAS_H: usize = 6;
+/// Interior width of the drive's slot.
+const SLOT_W: usize = 22;
+/// The disc sprite. `.` is transparent.
+const DISC: [&str; 3] = [".▄█████▄.", "██▀ ◉ ▀██", ".▀█████▀."];
+const DISC_W: usize = 9;
+// The slot (starting at column 3) must end before the eject glyph.
+const _: () = assert!(3 + SLOT_W < DRIVE_W - 3);
+
+/// Frames the disc hovers beside the drive before sliding in.
+const HOVER_FRAMES: usize = 6;
+/// Frames of the whole insert animation (hover + slide).
+pub(crate) const INTRO_FRAMES: usize = HOVER_FRAMES + 16;
+
+const LED_AMBER: Color = Color::Rgb(255, 176, 0);
+const LED_GREEN: Color = Color::Rgb(64, 255, 96);
+const LED_RED: Color = Color::Rgb(255, 64, 64);
+
+/// Spinner shown beside the LED while a rip runs.
+const SPINNER: [char; 4] = ['◐', '◓', '◑', '◒'];
+
+/// The drive's activity light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Led {
+    Off,
+    Amber,
+    Green,
+    Red,
+}
+
+/// The LED for `disc` at `t` frames into its intro: dark until the disc
+/// is in, then amber blinking while MusicBrainz is asked, green (blinking
+/// fast while ripping), red for an unknown disc.
+pub(crate) fn led_state(phase: &DiscPhase, ripping: bool, t: usize) -> Led {
+    if t < INTRO_FRAMES {
+        return Led::Off;
+    }
+    let blink = |period: usize| (t / period).is_multiple_of(2);
+    match phase {
+        DiscPhase::Reading if blink(8) => Led::Amber,
+        DiscPhase::Reading => Led::Off,
+        DiscPhase::Identified if ripping && !blink(3) => Led::Off,
+        DiscPhase::Identified => Led::Green,
+        DiscPhase::Unknown { .. } => Led::Red,
+    }
+}
+
+/// Column of the disc sprite's left edge `t` frames into the intro, or
+/// `None` once it is all the way in.
+pub(crate) fn disc_x(t: usize) -> Option<usize> {
+    let start = DRIVE_W + 2;
+    let end = DRIVE_W - DISC_W; // fully hidden behind the drive's wall
+    if t < HOVER_FRAMES {
+        return Some(start);
+    }
+    if t >= INTRO_FRAMES {
+        return None;
+    }
+    let slide = t - HOVER_FRAMES;
+    let span = INTRO_FRAMES - HOVER_FRAMES;
+    Some(start - (start - end) * slide / span)
+}
+
+/// A grid of styled cells, flattened to `Line`s for a `Paragraph`.
+struct Canvas {
+    cells: Vec<Vec<(char, Style)>>,
+}
+
+impl Canvas {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            cells: vec![vec![(' ', Style::default()); w]; h],
+        }
+    }
+
+    fn put(&mut self, x: usize, y: usize, ch: char, style: Style) {
+        if let Some(cell) = self.cells.get_mut(y).and_then(|r| r.get_mut(x)) {
+            *cell = (ch, style);
+        }
+    }
+
+    fn text(&mut self, x: usize, y: usize, s: &str, style: Style) {
+        for (i, ch) in s.chars().enumerate() {
+            self.put(x + i, y, ch, style);
+        }
+    }
+
+    fn into_lines(self) -> Vec<Line<'static>> {
+        self.cells
+            .into_iter()
+            .map(|row| {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                let mut run = String::new();
+                let mut run_style = Style::default();
+                for (ch, style) in row {
+                    if style != run_style && !run.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut run), run_style));
+                    }
+                    run_style = style;
+                    run.push(ch);
+                }
+                spans.push(Span::styled(run, run_style));
+                Line::from(spans)
+            })
+            .collect()
+    }
+}
+
+/// Draw the Disc view into the browser's area.
+pub(super) fn draw_disc_view(f: &mut Frame, app: &App, area: Rect) {
+    let t = app.theme();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(t.active_border())
+        .title(Span::styled(
+            " ░▒▓ AUDIO CD ▓▒░ ",
+            Style::default()
+                .fg(t.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .style(Style::default().bg(t.main_bg));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let Some(disc) = &app.cd.disc else {
+        // The view closes when the disc goes; this only shows for the
+        // frame in between.
+        f.render_widget(Paragraph::new("No disc in the drive").style(t.dim()), inner);
+        return;
+    };
+
+    let frame = app.anim_frame;
+    let since_intro = disc
+        .intro_frame
+        .map_or(INTRO_FRAMES, |start| frame.wrapping_sub(start));
+    let ripping = app.cd.rip.is_some();
+
+    let header_h = if inner.height >= 14 {
+        CANVAS_H as u16 + 1
+    } else {
+        0
+    };
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(header_h), Constraint::Min(3)])
+        .split(inner);
+
+    if header_h > 0 {
+        let show_drive = inner.width as usize >= CANVAS_W + 30;
+        let header = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(if show_drive { CANVAS_W as u16 + 4 } else { 0 }),
+                Constraint::Min(20),
+            ])
+            .split(parts[0]);
+        if show_drive {
+            let drive = drive_canvas(t, disc, app, since_intro, frame);
+            f.render_widget(Paragraph::new(drive), header[0].inner(margin_x(1)));
+        }
+        draw_hud(f, t, disc, app, since_intro, frame, header[1]);
+    }
+
+    draw_disc_table(f, t, disc, ripping, frame, parts[1]);
+}
+
+fn margin_x(x: u16) -> ratatui::layout::Margin {
+    ratatui::layout::Margin {
+        horizontal: x,
+        vertical: 0,
+    }
+}
+
+/// The drive, its LED and slot, and (during the intro) the disc flying in.
+fn drive_canvas(
+    t: &Theme,
+    disc: &DiscSession,
+    app: &App,
+    since_intro: usize,
+    frame: usize,
+) -> Vec<Line<'static>> {
+    let mut c = Canvas::new(CANVAS_W, CANVAS_H);
+    let frame_style = Style::default().fg(t.border);
+    let face = Style::default().fg(t.header_text);
+    let dim = Style::default().fg(t.dim_text);
+
+    let bar = "═".repeat(DRIVE_W - 2);
+    c.text(0, 0, &format!("╔{bar}╗"), frame_style);
+    c.text(0, 5, &format!("╚{bar}╝"), frame_style);
+    for y in 1..5 {
+        c.put(0, y, '║', frame_style);
+        // Row 3 is the slot's mouth on the right wall: left open so the
+        // disc visibly goes in through it.
+        if y != 3 {
+            c.put(DRIVE_W - 1, y, '║', frame_style);
+        }
+    }
+    c.text(2, 1, "▓▒░", Style::default().fg(t.accent_secondary));
+    c.text(
+        6,
+        1,
+        "ZY-ROM 52X",
+        face.add_modifier(Modifier::BOLD | Modifier::ITALIC),
+    );
+    let rule = "─".repeat(SLOT_W);
+    c.text(2, 2, &format!("┌{rule}┐"), dim);
+    c.text(2, 4, &format!("└{rule}┘"), dim);
+    c.put(2, 3, '│', dim);
+    c.put(3 + SLOT_W, 3, '│', dim);
+    c.put(DRIVE_W - 3, 3, '▲', dim);
+
+    // Slot contents.
+    let ripping = app.cd.rip.is_some();
+    let loaded = since_intro >= INTRO_FRAMES;
+    for i in 0..SLOT_W {
+        let (ch, style) = if !loaded {
+            (' ', dim)
+        } else if let Some(pct) = ripping.then(|| current_rip_percent(disc, app)).flatten() {
+            if i * 100 < usize::from(pct) * SLOT_W {
+                ('█', Style::default().fg(t.progress_bar))
+            } else {
+                ('░', dim)
+            }
+        } else if disc.phase == DiscPhase::Reading {
+            // A read head sweeping back and forth.
+            let period = 2 * (SLOT_W - 1);
+            let pos = frame % period;
+            let head = if pos < SLOT_W { pos } else { period - pos };
+            if i == head {
+                ('█', Style::default().fg(LED_AMBER))
+            } else {
+                ('░', dim)
+            }
+        } else {
+            ('═', dim)
+        };
+        c.put(3 + i, 3, ch, style);
+    }
+
+    // LED and rip spinner.
+    let led = led_state(&disc.phase, ripping, since_intro);
+    let (glyph, color) = match led {
+        Led::Off => ('○', t.dim_text),
+        Led::Amber => ('●', LED_AMBER),
+        Led::Green => ('●', LED_GREEN),
+        Led::Red => ('●', LED_RED),
+    };
+    c.put(DRIVE_W - 8, 1, glyph, Style::default().fg(color));
+    if ripping {
+        c.put(
+            DRIVE_W - 5,
+            1,
+            SPINNER[(frame / 3) % SPINNER.len()],
+            Style::default().fg(t.accent_secondary),
+        );
+    }
+
+    // The disc, clipped where it has gone behind the drive's wall.
+    if let Some(x0) = disc_x(since_intro) {
+        for (dy, row) in DISC.iter().enumerate() {
+            for (dx, ch) in row.chars().enumerate() {
+                let x = x0 + dx;
+                if ch == '.' || x < DRIVE_W {
+                    continue;
+                }
+                // A rainbow sheen sweeping across the disc's face.
+                let color = if ch == '◉' {
+                    t.dim_text
+                } else if (dx + frame / 2).is_multiple_of(3) {
+                    t.progress_bar
+                } else {
+                    t.accent_secondary
+                };
+                c.put(x, 2 + dy, ch, Style::default().fg(color));
+            }
+        }
+    }
+    c.into_lines()
+}
+
+/// Percent of the track being ripped, from its row.
+fn current_rip_percent(disc: &DiscSession, app: &App) -> Option<u8> {
+    let position = app.cd.rip.as_ref()?.position;
+    disc.rows
+        .iter()
+        .find(|r| u32::from(r.position) == position)?
+        .rip_percent()
+}
+
+/// The banner, album, artist, and the arcade-style counters.
+fn draw_hud(
+    f: &mut Frame,
+    t: &Theme,
+    disc: &DiscSession,
+    app: &App,
+    since_intro: usize,
+    frame: usize,
+    area: Rect,
+) {
+    let flash_on = (frame / 10).is_multiple_of(2);
+    let accent = Style::default()
+        .fg(t.accent_secondary)
+        .add_modifier(Modifier::BOLD);
+    let done = disc
+        .rows
+        .iter()
+        .filter(|r| r.status == RowStatus::Done)
+        .count();
+
+    let banner: Span<'static> = if since_intro < INTRO_FRAMES {
+        Span::styled("▶ LOADING DISC…", accent)
+    } else if let Some(rip) = &app.cd.rip {
+        Span::styled(
+            format!(
+                "◐ RIPPING {:02}/{:02} — C TO CANCEL",
+                rip.current, rip.total
+            ),
+            accent,
+        )
+    } else {
+        match &disc.phase {
+            DiscPhase::Reading => Span::styled(
+                "▶ QUERYING MUSICBRAINZ…",
+                if flash_on {
+                    accent
+                } else {
+                    Style::default().fg(t.dim_text)
+                },
+            ),
+            DiscPhase::Identified if done == disc.rows.len() && done > 0 => {
+                Span::styled("★ RIP COMPLETE ★", t.success().add_modifier(Modifier::BOLD))
+            }
+            DiscPhase::Identified => Span::styled(
+                "★ DISC IDENTIFIED ★  PRESS I TO IMPORT",
+                if flash_on {
+                    accent
+                } else {
+                    Style::default().fg(t.header_text)
+                },
+            ),
+            DiscPhase::Unknown { reason } => Span::styled(
+                format!("✗ UNKNOWN DISC — {reason}"),
+                t.error().add_modifier(Modifier::BOLD),
+            ),
+        }
+    };
+
+    let total_ms: u64 = disc.rows.iter().filter_map(|r| r.length_ms).sum();
+    let counters = Line::from(vec![
+        Span::styled("TRACKS ", Style::default().fg(t.dim_text)),
+        Span::styled(format!("{:02}", disc.rows.len()), accent),
+        Span::styled("   TIME ", Style::default().fg(t.dim_text)),
+        Span::styled(format_ms(total_ms), accent),
+        Span::styled("   RIPPED ", Style::default().fg(t.dim_text)),
+        Span::styled(format!("{done:02}/{:02}", disc.rows.len()), accent),
+    ]);
+
+    let album = disc.album.as_deref().unwrap_or(match disc.phase {
+        DiscPhase::Reading => "…",
+        _ => "Unknown album",
+    });
+    let artist = disc.artist.as_deref().unwrap_or("");
+    let lines = vec![
+        Line::from(banner),
+        Line::raw(""),
+        Line::from(Span::styled(
+            album.to_owned(),
+            t.header().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw(artist.to_owned())),
+        counters,
+        Line::from(Span::styled(
+            format!("DISC ID {}", disc.mb_disc_id),
+            Style::default().fg(t.dim_text),
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// The track table: number, title, length, rip status.
+fn draw_disc_table(
+    f: &mut Frame,
+    t: &Theme,
+    disc: &DiscSession,
+    ripping: bool,
+    frame: usize,
+    area: Rect,
+) {
+    let header = Row::new(["  #", "TITLE", "TIME", "STATUS"]).style(
+        Style::default()
+            .fg(t.header_text)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+    );
+    let rows: Vec<Row> = disc
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let marker = if i == disc.cursor { "►" } else { " " };
+            let bg = if i % 2 == 1 { t.alt_row_bg } else { t.main_bg };
+            Row::new(vec![
+                Cell::from(format!("{marker} {:02}", row.position)),
+                Cell::from(row.title.clone()),
+                Cell::from(row.length_ms.map(format_ms).unwrap_or_default()),
+                status_cell(t, row, ripping, frame),
+            ])
+            .style(Style::default().bg(bg))
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(5),
+            Constraint::Min(12),
+            Constraint::Length(6),
+            Constraint::Length(16),
+        ],
+    )
+    .header(header)
+    .column_spacing(1)
+    .row_highlight_style(t.selected());
+    let mut state = TableState::default().with_selected(Some(disc.cursor));
+    f.render_stateful_widget(table, area, &mut state);
+}
+
+/// Width of the per-row rip progress bar.
+const ROW_BAR_W: usize = 8;
+
+fn status_cell(t: &Theme, row: &DiscRow, ripping: bool, frame: usize) -> Cell<'static> {
+    match &row.status {
+        RowStatus::Idle => Cell::from(Span::styled("·", Style::default().fg(t.dim_text))),
+        RowStatus::Queued if ripping => {
+            Cell::from(Span::styled("QUEUED", Style::default().fg(t.dim_text)))
+        }
+        RowStatus::Queued => Cell::from(""),
+        RowStatus::Ripping { .. } => match row.rip_percent() {
+            Some(pct) => {
+                let filled = usize::from(pct) * ROW_BAR_W / 100;
+                Cell::from(Line::from(vec![
+                    Span::styled("▓".repeat(filled), Style::default().fg(t.progress_bar)),
+                    Span::styled(
+                        "░".repeat(ROW_BAR_W - filled),
+                        Style::default().fg(t.progress_bg),
+                    ),
+                    Span::styled(
+                        format!(" {pct:>2}%"),
+                        Style::default()
+                            .fg(t.accent_secondary)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]))
+            }
+            None => Cell::from(Span::styled(
+                format!("{} RIPPING", SPINNER[(frame / 3) % SPINNER.len()]),
+                Style::default().fg(t.accent_secondary),
+            )),
+        },
+        RowStatus::Done => Cell::from(Span::styled(
+            "★ DONE",
+            t.success().add_modifier(Modifier::BOLD),
+        )),
+        RowStatus::Failed(_) => Cell::from(Span::styled(
+            "✗ FAILED",
+            t.error().add_modifier(Modifier::BOLD),
+        )),
+    }
+}
+
+/// `M:SS`.
+fn format_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn led_is_dark_until_the_disc_is_in() {
+        for phase in [
+            DiscPhase::Reading,
+            DiscPhase::Identified,
+            DiscPhase::Unknown { reason: "x".into() },
+        ] {
+            assert_eq!(led_state(&phase, false, INTRO_FRAMES - 1), Led::Off);
+        }
+    }
+
+    #[test]
+    fn led_blinks_amber_while_reading_and_settles_by_phase() {
+        let reading: Vec<_> = (0..16)
+            .map(|i| led_state(&DiscPhase::Reading, false, INTRO_FRAMES + i))
+            .collect();
+        assert!(reading.contains(&Led::Amber) && reading.contains(&Led::Off));
+        assert!(reading.iter().all(|l| matches!(l, Led::Amber | Led::Off)));
+
+        assert_eq!(
+            led_state(&DiscPhase::Identified, false, INTRO_FRAMES + 5),
+            Led::Green
+        );
+        assert_eq!(
+            led_state(&DiscPhase::Unknown { reason: "x".into() }, false, 999),
+            Led::Red
+        );
+        let ripping: Vec<_> = (0..6)
+            .map(|i| led_state(&DiscPhase::Identified, true, INTRO_FRAMES + i))
+            .collect();
+        assert!(ripping.contains(&Led::Green) && ripping.contains(&Led::Off));
+    }
+
+    #[test]
+    fn disc_hovers_then_slides_monotonically_into_the_drive() {
+        assert_eq!(disc_x(0), Some(DRIVE_W + 2));
+        assert_eq!(disc_x(HOVER_FRAMES - 1), Some(DRIVE_W + 2));
+        let xs: Vec<usize> = (HOVER_FRAMES..INTRO_FRAMES)
+            .map(|t| disc_x(t).unwrap())
+            .collect();
+        assert!(xs.windows(2).all(|w| w[1] <= w[0]), "never moves back out");
+        assert!(*xs.last().unwrap() < DRIVE_W, "ends inside the drive");
+        assert_eq!(disc_x(INTRO_FRAMES), None);
+    }
+
+    #[test]
+    fn drive_rows_are_canvas_wide() {
+        // The art is hand-laid: every sprite row must be the width the
+        // geometry constants claim.
+        for row in DISC {
+            assert_eq!(row.chars().count(), DISC_W);
+        }
+    }
+}

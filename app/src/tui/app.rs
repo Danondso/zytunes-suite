@@ -13,7 +13,7 @@ mod scan_phrase;
 #[path = "tag_manager.rs"]
 pub mod tag_manager;
 
-pub use disc::CdState;
+pub use disc::{CdState, DiscPhase, DiscRow, DiscSession, RowStatus};
 pub use import::{effective_position, ImportField, ImportOverlay};
 pub use playlists::{
     device_playlist_sync_enabled, AddToPlaylistPicker, GenerationFormState, PendingPlaylistImport,
@@ -73,6 +73,9 @@ pub enum BrowseMode {
     Library,
     Device,
     Playlists,
+    /// The audio CD in the drive: its tracks and their rip status. Only
+    /// reachable while a disc is in (see [`App::toggle_browse_mode`]).
+    Disc,
 }
 
 /// A single sidebar row, either a bare artist entry, a paired
@@ -5279,26 +5282,38 @@ impl App {
         }
     }
 
-    /// Cycle the browse mode: Library → Device → Playlists → Library.
-    /// `Device` is skipped when no device is connected (parallels the
-    /// existing `v` gate). Playlists mode is always reachable so users can
-    /// still curate without a device hooked up.
+    /// Cycle the browse mode: Library → Device → Playlists → Disc →
+    /// Library. `Device` is skipped when no device is connected and `Disc`
+    /// when no disc is in the drive. Playlists mode is always reachable so
+    /// users can still curate without a device hooked up.
+    ///
+    /// While the footer shows the "CD inserted" alert (a disc the user has
+    /// not opened yet), `v` goes straight to the Disc view instead.
     pub fn toggle_browse_mode(&mut self) {
-        self.save_sidebar_pos();
-        let device_connected = self.device.status == DeviceStatus::Connected;
-        self.browse_mode = match self.browse_mode {
-            BrowseMode::Library => {
-                if device_connected {
-                    BrowseMode::Device
-                } else {
-                    BrowseMode::Playlists
-                }
+        let next = if self.disc_alert_active() {
+            BrowseMode::Disc
+        } else {
+            let device_connected = self.device.status == DeviceStatus::Connected;
+            let disc_present = self.cd.disc.is_some();
+            match self.browse_mode {
+                BrowseMode::Library if device_connected => BrowseMode::Device,
+                BrowseMode::Library | BrowseMode::Device => BrowseMode::Playlists,
+                BrowseMode::Playlists if disc_present => BrowseMode::Disc,
+                BrowseMode::Playlists | BrowseMode::Disc => BrowseMode::Library,
             }
-            BrowseMode::Device => BrowseMode::Playlists,
-            BrowseMode::Playlists => BrowseMode::Library,
         };
+        self.set_browse_mode(next);
+    }
+
+    /// Switch browse mode, saving and rebuilding the sidebar around it.
+    fn set_browse_mode(&mut self, mode: BrowseMode) {
+        self.save_sidebar_pos();
+        self.browse_mode = mode;
         self.refresh_sidebar();
         self.active_panel = Panel::Library;
+        if mode == BrowseMode::Disc {
+            self.on_disc_view_opened();
+        }
     }
 
     /// Collect device paths for the currently selected item(s) based on active panel.
@@ -5421,6 +5436,8 @@ impl App {
     /// index). Call when the underlying data changes, not on every keystroke.
     fn rebuild_sidebar_source(&mut self) {
         self.sidebar_items_full = match self.browse_mode {
+            // The Disc view replaces the sidebar; it lists nothing.
+            BrowseMode::Disc => Vec::new(),
             BrowseMode::Playlists => {
                 // Sort: generated playlists first, then by `updated_at_ms`
                 // descending. Most-recently-touched stays at the top.
@@ -6310,7 +6327,7 @@ impl App {
             None | Some(CdStatusEvent::NoDrive) => {
                 self.set_toast("No optical drive detected".into(), true);
             }
-            Some(CdStatusEvent::NoMedia { .. }) => {
+            Some(CdStatusEvent::NoMedia) => {
                 self.set_toast("Insert a CD to import".into(), true);
             }
             Some(CdStatusEvent::Reading { .. }) => {
@@ -12485,14 +12502,7 @@ mod tests {
 
     fn mock_cd_drive() -> crate::background::CdStatusEvent {
         use crate::background::CdStatusEvent;
-        use zytunes::cd::drive::CdDrive;
-        CdStatusEvent::NoMedia {
-            drive: CdDrive {
-                path: std::path::PathBuf::from("/dev/disk4"),
-                name: "Optical Drive (/dev/disk4)".into(),
-                media_present: Some(false),
-            },
-        }
+        CdStatusEvent::NoMedia
     }
 
     #[test]
@@ -12887,14 +12897,10 @@ mod tests {
             position: 1,
             current: 1,
             total: 3,
-            track_title: "Come Together".into(),
-            track_length_ms: Some(259_000),
         }));
         let rip = app.cd.rip.as_ref().expect("rip state populated");
         assert_eq!(rip.current, 1);
         assert_eq!(rip.total, 3);
-        assert_eq!(rip.track_title, "Come Together");
-        assert_eq!(rip.track_length_ms, Some(259_000));
         assert_eq!(rip.elapsed_ms, 0);
     }
 
@@ -12907,13 +12913,11 @@ mod tests {
         assert!(app.cd.rip.is_none());
 
         // After Started, Progress events update the elapsed field so the
-        // status bar can compute "elapsed / total — N%".
+        // row can show "N%" against the track's length.
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Started {
             position: 1,
             current: 1,
             total: 1,
-            track_title: "T".into(),
-            track_length_ms: Some(60_000),
         }));
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Progress { elapsed_ms: 15_000 }));
         let rip = app.cd.rip.as_ref().unwrap();
@@ -12934,8 +12938,6 @@ mod tests {
             position: 1,
             current: 1,
             total: 1,
-            track_title: "X".into(),
-            track_length_ms: None,
             elapsed_ms: 0,
             errors: vec![],
         });
@@ -12965,8 +12967,6 @@ mod tests {
             position: 1,
             current: 1,
             total: 3,
-            track_title: "X".into(),
-            track_length_ms: None,
             elapsed_ms: 0,
             errors: vec![],
         });
@@ -12992,8 +12992,6 @@ mod tests {
             position: 1,
             current: 3,
             total: 3,
-            track_title: "X".into(),
-            track_length_ms: None,
             elapsed_ms: 0,
             errors: vec![],
         });
@@ -13018,8 +13016,6 @@ mod tests {
             position: 1,
             current: 5,
             total: 5,
-            track_title: "X".into(),
-            track_length_ms: None,
             elapsed_ms: 0,
             errors: vec!["track 3: disk read".into()],
         });
@@ -14439,8 +14435,6 @@ mod tests {
             position: 1,
             current: 1,
             total: 3,
-            track_title: "X".into(),
-            track_length_ms: None,
             elapsed_ms: 0,
             errors: vec![],
         });

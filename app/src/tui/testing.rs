@@ -63,9 +63,9 @@ impl Harness {
     pub fn step(&mut self) {
         // Mirror the run loop's height snapshot so visibility-gated key
         // handling (stem strip) sees the harness's real terminal size.
-        if let Ok(size) = self.term.size() {
-            self.app.last_term_height = size.height;
-        }
+        // `TestBackend`'s error type is uninhabited: size() cannot fail.
+        let Ok(size) = self.term.size();
+        self.app.last_term_height = size.height;
         while let Ok(ev) = self.bg_rx.try_recv() {
             self.app.handle_bg_event(ev);
         }
