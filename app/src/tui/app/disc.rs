@@ -283,8 +283,12 @@ impl CdState {
                 reason,
             } => {
                 if mb_disc_id.is_empty() {
-                    // The TOC could not be read: nothing to show rows for.
-                    if self.rip.is_none() {
+                    // The TOC could not be read: nothing to show rows for,
+                    // except a rip still reporting or the results of one
+                    // that ejected its disc (as for an empty drive).
+                    let keep = self.rip.is_some()
+                        || self.disc.as_ref().is_some_and(|d| d.ejected_at.is_some());
+                    if !keep {
                         self.disc = None;
                     }
                 } else {
@@ -1350,6 +1354,25 @@ mod tests {
         app.toggle_browse_mode();
         assert_eq!(app.browse_mode, BrowseMode::Library);
         assert!(app.cd.disc.is_none());
+    }
+
+    #[test]
+    fn an_unreadable_drive_keeps_the_ejected_results_too() {
+        let (mut app, _rx, _tx) = on_disc_view();
+        complete(&mut app, true);
+        app.on_cd_status(CdStatusEvent::UnknownDisc {
+            drive: drive(),
+            toc: DiscToc {
+                first_track: 0,
+                last_track: 0,
+                lead_out_lba: 0,
+                tracks: vec![],
+            },
+            mb_disc_id: String::new(),
+            reason: "IO".into(),
+        });
+        assert_eq!(app.browse_mode, BrowseMode::Disc);
+        assert!(app.disc_ejected());
     }
 
     #[test]

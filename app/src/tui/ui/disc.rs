@@ -359,10 +359,17 @@ fn draw_hud(
         .filter(|r| r.status == RowStatus::Done)
         .count();
 
-    let all_done = done == disc.rows.len() && done > 0;
+    // The rip finished with every track it was asked for: none failed,
+    // and tracks left out of it don't count against it.
+    let rip_complete = app.cd.rip.is_none()
+        && done > 0
+        && !disc
+            .rows
+            .iter()
+            .any(|r| matches!(r.status, RowStatus::Failed(_)));
     let banner: Span<'static> = if disc.ejected_at.is_some() {
         Span::styled(
-            if all_done {
+            if rip_complete {
                 "⏏ DISC EJECTED  ★ RIP COMPLETE ★"
             } else {
                 "⏏ DISC EJECTED"
@@ -389,7 +396,7 @@ fn draw_hud(
                     Style::default().fg(t.dim_text)
                 },
             ),
-            DiscPhase::Identified if all_done => {
+            DiscPhase::Identified if rip_complete => {
                 Span::styled("★ RIP COMPLETE ★", t.success().add_modifier(Modifier::BOLD))
             }
             DiscPhase::Identified => Span::styled(
