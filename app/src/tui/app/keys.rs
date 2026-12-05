@@ -123,7 +123,7 @@ impl App {
         if self.browse_mode == BrowseMode::Disc {
             // The CD view replaces the browser: its own keys, then the
             // app-wide ones, never the browser's.
-            if self.handle_disc_view_key(key) {
+            if self.handle_disc_view_key(key, audio_tx) {
                 return KeyOutcome::Continue;
             }
             return self

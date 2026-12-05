@@ -1774,7 +1774,8 @@ fn draw_keys_panel(f: &mut Frame, app: &App, area: Rect) {
             " Audio CD",
             vec![
                 ("\u{2191}\u{2193}", "Navigate"),
-                ("Enter/i", "Import (rip)"),
+                ("Enter", "Play track"),
+                ("i", "Import (rip)"),
                 ("c", "Cancel rip"),
                 ("e", "Eject"),
             ],
@@ -2621,7 +2622,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, footer_left_width: u16) {
     });
     let right = match app.browse_mode {
         BrowseMode::Disc => {
-            "↑↓:move | ⏎/i:import | e:eject | c:cancel rip | v:cycle | ?:help".to_string()
+            "⏎:play | i:import | e:eject | c:cancel rip | n/p:skip | v:cycle | ?:help".to_string()
         }
         BrowseMode::Device => "v:cycle | a:queue rm | D:delete | C:clr | ?:help".to_string(),
         BrowseMode::Playlists => {
@@ -2834,7 +2835,8 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "",
         "  CD view",
         "  Up/Down     Move between tracks",
-        "  Enter / i   Import: MusicBrainz match, then rip",
+        "  Enter       Play the track off the disc (n / p walk the disc)",
+        "  i           Import: MusicBrainz match, then rip",
         "  c           Cancel the rip",
         "  e           Eject the disc",
         "",

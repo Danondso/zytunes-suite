@@ -191,19 +191,76 @@ fn read_sectors(
     }
 }
 
+/// What a non-blocking [`TrackReader::try_read`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryRead {
+    /// This many bytes were copied in.
+    Data(usize),
+    /// The drive has not delivered the next audio yet.
+    Pending,
+    /// The track is complete.
+    End,
+}
+
+impl TrackReader {
+    /// Copy what is already buffered into `buf`, up to the track's end.
+    fn take_buffered(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if self.pos >= self.pending.len() {
+            return None;
+        }
+        let n = (self.pending.len() - self.pos)
+            .min(buf.len())
+            .min(self.remaining as usize);
+        buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+        self.pos += n;
+        self.remaining -= n as u64;
+        Some(n)
+    }
+
+    /// The read thread ended before the track did.
+    fn ended_early(&self) -> io::Error {
+        // Not `Interrupted` for a stopped read: `io::copy` (the rip's
+        // feeder) retries that kind, forever here.
+        if self.stop.load(Ordering::SeqCst) {
+            io::Error::other("disc read stopped")
+        } else {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("disc read ended {} bytes short", self.remaining),
+            )
+        }
+    }
+
+    /// Like `read`, but never waits on the drive: for a real-time
+    /// consumer (the audio output callback), which must not block.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> io::Result<TryRead> {
+        loop {
+            if self.remaining == 0 {
+                return Ok(TryRead::End);
+            }
+            if let Some(n) = self.take_buffered(buf) {
+                return Ok(TryRead::Data(n));
+            }
+            match self.chunks.try_recv() {
+                Ok(Ok(chunk)) => {
+                    self.pending = chunk;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::TryRecvError::Empty) => return Ok(TryRead::Pending),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(self.ended_early()),
+            }
+        }
+    }
+}
+
 impl Read for TrackReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.remaining == 0 {
                 return Ok(0);
             }
-            if self.pos < self.pending.len() {
-                let n = (self.pending.len() - self.pos)
-                    .min(buf.len())
-                    .min(self.remaining as usize);
-                buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
-                self.pos += n;
-                self.remaining -= n as u64;
+            if let Some(n) = self.take_buffered(buf) {
                 return Ok(n);
             }
             match self.chunks.recv() {
@@ -212,17 +269,7 @@ impl Read for TrackReader {
                     self.pos = 0;
                 }
                 Ok(Err(e)) => return Err(e),
-                // Not `Interrupted` for a stopped read: `io::copy` (the
-                // rip's feeder) retries that kind, forever here.
-                Err(_) if self.stop.load(Ordering::SeqCst) => {
-                    return Err(io::Error::other("disc read stopped"));
-                }
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!("disc read ended {} bytes short", self.remaining),
-                    ));
-                }
+                Err(_) => return Err(self.ended_early()),
             }
         }
     }
@@ -397,6 +444,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("sector 7"));
+    }
+
+    #[test]
+    fn try_read_never_waits() {
+        let (mut r, tx) = fake(8);
+        let mut buf = [0u8; 8];
+        assert_eq!(r.try_read(&mut buf).unwrap(), TryRead::Pending);
+        tx.send(Ok(vec![5; 4])).unwrap();
+        assert_eq!(r.try_read(&mut buf).unwrap(), TryRead::Data(4));
+        tx.send(Ok(vec![6; 8])).unwrap();
+        assert_eq!(
+            r.try_read(&mut buf).unwrap(),
+            TryRead::Data(4),
+            "stops at the end"
+        );
+        assert_eq!(r.try_read(&mut buf).unwrap(), TryRead::End);
+
+        let (mut broken, tx) = fake(8);
+        tx.send(Err(io::Error::other("EIO"))).unwrap();
+        assert!(broken.try_read(&mut buf).is_err());
     }
 
     #[test]

@@ -20,7 +20,10 @@ use zytunes::musicbrainz::{render_artist_credit, Release};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{App, BrowseMode};
+use std::sync::{mpsc, Arc};
+
+use super::{App, BrowseMode, CdOrigin, PlayOrigin, TrackInfo};
+use crate::audio::AudioCommand;
 use crate::background::{BgCommand, CdStatusEvent, RipEvent, RipTrackResult};
 
 /// CD-import state tracked by the TUI.
@@ -106,6 +109,8 @@ pub enum DiscPhase {
 pub struct DiscSession {
     pub mb_disc_id: String,
     pub drive: CdDrive,
+    /// The disc's table of contents: playback reads tracks through it.
+    pub toc: DiscToc,
     pub phase: DiscPhase,
     pub rows: Vec<DiscRow>,
     /// Album and artist of the release the titles came from.
@@ -184,6 +189,7 @@ impl DiscSession {
         Self {
             mb_disc_id,
             drive,
+            toc,
             phase: DiscPhase::Reading,
             rows,
             album: None,
@@ -403,6 +409,13 @@ impl App {
     /// intro when the user is already looking, and offer the import popup.
     pub(super) fn on_cd_status(&mut self, status: CdStatusEvent) {
         self.cd.apply_status(status);
+        let disc_id = self.cd.disc.as_ref().map(|d| d.mb_disc_id.as_str());
+        if self
+            .playing_cd()
+            .is_some_and(|cd| Some(cd.mb_disc_id.as_str()) != disc_id)
+        {
+            self.stop_cd_playback();
+        }
         if self.browse_mode == BrowseMode::Disc {
             if self.cd.disc.is_some() {
                 self.on_disc_view_opened();
@@ -454,7 +467,11 @@ impl App {
     /// The Disc view's own keys. The view replaces the browser, so the
     /// dispatcher sends anything this does not claim to the app-wide key
     /// map only ([`App::handle_app_key`]), never to the browser's.
-    pub(super) fn handle_disc_view_key(&mut self, key: KeyEvent) -> bool {
+    pub(super) fn handle_disc_view_key(
+        &mut self,
+        key: KeyEvent,
+        audio_tx: &mpsc::Sender<AudioCommand>,
+    ) -> bool {
         if self.browse_mode != BrowseMode::Disc || key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
@@ -465,7 +482,10 @@ impl App {
             KeyCode::PageDown => self.move_disc_cursor(10),
             KeyCode::Home => self.move_disc_cursor(isize::MIN),
             KeyCode::End => self.move_disc_cursor(isize::MAX),
-            KeyCode::Enter => self.handle_cd_import_key(),
+            KeyCode::Enter => self.play_disc_track(audio_tx),
+            // Space starts the cursor's track when nothing is loaded;
+            // otherwise it is the usual pause / resume.
+            KeyCode::Char(' ') if self.now_playing.is_none() => self.play_disc_track(audio_tx),
             KeyCode::Char('e') => self.eject_disc(),
             _ => return false,
         }
@@ -489,10 +509,97 @@ impl App {
         let Some(disc) = &self.cd.disc else {
             return;
         };
-        self.pending_bg_commands.push(BgCommand::EjectCd {
-            drive_path: disc.drive.path.clone(),
-        });
+        let drive_path = disc.drive.path.clone();
+        self.stop_cd_playback();
+        self.pending_bg_commands
+            .push(BgCommand::EjectCd { drive_path });
         self.set_toast("Ejecting disc…".into(), false);
+    }
+
+    /// Play the track under the Disc view's cursor, with the disc's tracks
+    /// as the session's playlist (next / previous / auto-advance walk the
+    /// disc). Refused while a rip is reading the drive. Enter on the
+    /// track already loaded resumes or restarts it instead.
+    pub(super) fn play_disc_track(&mut self, audio_tx: &mpsc::Sender<AudioCommand>) {
+        if self.cd.rip.is_some() {
+            self.set_toast(
+                "Playback is paused while ripping — c cancels the rip".into(),
+                true,
+            );
+            return;
+        }
+        let Some(index) = self
+            .cd
+            .disc
+            .as_ref()
+            .filter(|d| !d.rows.is_empty())
+            .map(|d| d.cursor.min(d.rows.len() - 1))
+        else {
+            return;
+        };
+        if self.playing_disc_row() == Some(index) && self.resume_or_restart_current(audio_tx) {
+            return;
+        }
+        let Some(disc) = &self.cd.disc else {
+            return;
+        };
+        let artist = disc.artist.clone().unwrap_or_default();
+        let album = disc.album.clone().unwrap_or_default();
+        let playlist: Arc<[TrackInfo]> = disc
+            .rows
+            .iter()
+            .map(|row| {
+                TrackInfo::new(
+                    row.title.clone(),
+                    artist.clone(),
+                    album.clone(),
+                    row.length_ms,
+                    Some("Audio CD".into()),
+                    None,
+                    Some(u32::from(row.position)),
+                    None,
+                    None,
+                    false,
+                )
+            })
+            .collect();
+        let origin = PlayOrigin::Cd(Arc::new(CdOrigin {
+            drive: disc.drive.path.clone(),
+            toc: disc.toc.clone(),
+            mb_disc_id: disc.mb_disc_id.clone(),
+            positions: disc.rows.iter().map(|row| row.position).collect(),
+        }));
+        self.record_now_playing_skip();
+        self.play_from_playlist(index, playlist, origin, audio_tx);
+    }
+
+    /// The disc the current session plays from, if it is a CD session.
+    pub(crate) fn playing_cd(&self) -> Option<&CdOrigin> {
+        match &self.now_playing.as_ref()?.origin {
+            PlayOrigin::Cd(cd) => Some(cd),
+            PlayOrigin::Files => None,
+        }
+    }
+
+    /// Row of the disc the current session is playing, when it plays this
+    /// disc.
+    pub fn playing_disc_row(&self) -> Option<usize> {
+        let disc = self.cd.disc.as_ref()?;
+        let cd = self.playing_cd()?;
+        (cd.mb_disc_id == disc.mb_disc_id)
+            .then(|| self.now_playing.as_ref().map(|np| np.track_index))?
+    }
+
+    /// End a CD session (the disc is leaving, or a rip needs the drive).
+    /// A no-op for any other session. Queued, since event handlers have
+    /// no audio sender.
+    pub(super) fn stop_cd_playback(&mut self) {
+        if self.playing_cd().is_none() {
+            return;
+        }
+        self.reset_stems_for_track_change();
+        self.pending_audio_commands.push(AudioCommand::Stop);
+        self.now_playing = None;
     }
 
     /// The worker ran an eject. Poll right away so the view closes as
@@ -997,5 +1104,140 @@ mod tests {
         app.cd.last_request = Some(Instant::now());
         app.on_cd_ejected(Ok(()));
         assert!(app.cd.last_request.is_none(), "polls right away");
+    }
+
+    // -- CD playback --
+
+    /// `app_with_disc` opened on the Disc view, popup closed, with an
+    /// audio channel to watch.
+    fn on_disc_view() -> (
+        App,
+        std::sync::mpsc::Receiver<AudioCommand>,
+        mpsc::Sender<AudioCommand>,
+    ) {
+        let mut app = app_with_disc();
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        let (tx, rx) = mpsc::channel();
+        (app, rx, tx)
+    }
+
+    fn played_track(rx: &mpsc::Receiver<AudioCommand>) -> Option<u8> {
+        rx.try_iter().find_map(|c| match c {
+            AudioCommand::PlayCd { track, disc } => {
+                assert_eq!(disc.drive, PathBuf::from("/dev/sr0"));
+                Some(track)
+            }
+            _ => None,
+        })
+    }
+
+    fn key_with(app: &mut App, code: KeyCode, audio_tx: &mpsc::Sender<AudioCommand>) {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        app.handle_key(
+            KeyEvent::new(code, KeyModifiers::empty()),
+            &cmd_tx,
+            audio_tx,
+        );
+    }
+
+    #[test]
+    fn enter_plays_the_cursors_track_off_the_disc_and_n_walks_the_disc() {
+        let (mut app, rx, tx) = on_disc_view();
+        key_with(&mut app, KeyCode::Down, &tx);
+        key_with(&mut app, KeyCode::Enter, &tx);
+        assert_eq!(played_track(&rx), Some(2));
+        let np = app.now_playing.as_ref().expect("playing");
+        assert_eq!(np.track_name, "B");
+        assert_eq!(np.album, "Album");
+        assert_eq!(np.playlist.len(), 3);
+        assert_eq!(np.track_id, None, "a CD track is not a library track");
+        assert_eq!(app.playing_disc_row(), Some(1));
+
+        key_with(&mut app, KeyCode::Char('n'), &tx);
+        assert_eq!(played_track(&rx), Some(3), "next stays on the disc");
+    }
+
+    #[test]
+    fn enter_on_the_loaded_track_restarts_it_instead_of_reopening_the_drive() {
+        let (mut app, rx, tx) = on_disc_view();
+        key_with(&mut app, KeyCode::Enter, &tx);
+        assert_eq!(played_track(&rx), Some(1));
+        key_with(&mut app, KeyCode::Enter, &tx);
+        let cmds: Vec<_> = rx.try_iter().collect();
+        assert!(cmds.iter().any(|c| matches!(c, AudioCommand::Scrub { .. })));
+        assert!(!cmds
+            .iter()
+            .any(|c| matches!(c, AudioCommand::PlayCd { .. })));
+    }
+
+    #[test]
+    fn space_with_nothing_loaded_plays_the_cursors_track() {
+        let (mut app, rx, tx) = on_disc_view();
+        key_with(&mut app, KeyCode::Char(' '), &tx);
+        assert_eq!(played_track(&rx), Some(1));
+        key_with(&mut app, KeyCode::Char(' '), &tx);
+        assert!(rx.try_iter().any(|c| matches!(c, AudioCommand::Pause)));
+    }
+
+    #[test]
+    fn playback_is_refused_while_ripping() {
+        let (mut app, rx, tx) = on_disc_view();
+        app.cd.apply_rip_event(RipEvent::Started {
+            position: 1,
+            current: 1,
+            total: 1,
+        });
+        key_with(&mut app, KeyCode::Enter, &tx);
+        assert_eq!(played_track(&rx), None);
+        assert!(app.now_playing.is_none());
+    }
+
+    #[test]
+    fn starting_a_rip_stops_cd_playback() {
+        let (mut app, _rx, tx) = on_disc_view();
+        app.music_dir_cache = Some(PathBuf::from("/tmp/zytunes-disc-rip-stop"));
+        key_with(&mut app, KeyCode::Enter, &tx);
+        assert!(app.now_playing.is_some());
+        app.handle_cd_import_key();
+        app.confirm_import();
+        assert!(app.now_playing.is_none());
+        assert!(app
+            .pending_audio_commands
+            .iter()
+            .any(|c| matches!(c, AudioCommand::Stop)));
+    }
+
+    #[test]
+    fn the_disc_leaving_or_changing_stops_its_playback() {
+        let (mut app, _rx, tx) = on_disc_view();
+        key_with(&mut app, KeyCode::Enter, &tx);
+        // The same disc re-polled keeps playing.
+        app.on_cd_status(identified("d1", release("r1", &["A", "B", "C"])));
+        assert!(app.now_playing.is_some());
+        app.on_cd_status(reading("d2"));
+        assert!(app.now_playing.is_none(), "another disc went in");
+    }
+
+    #[test]
+    fn eject_stops_cd_playback_first() {
+        let (mut app, _rx, tx) = on_disc_view();
+        key_with(&mut app, KeyCode::Enter, &tx);
+        key_with(&mut app, KeyCode::Char('e'), &tx);
+        assert!(app.now_playing.is_none());
+    }
+
+    #[test]
+    fn stems_are_refused_for_a_cd_track() {
+        let (mut app, _rx, tx) = on_disc_view();
+        key_with(&mut app, KeyCode::Enter, &tx);
+        app.press_stem_mode();
+        assert!(!app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::SeparateStems { .. })));
+        let (msg, _, is_error) = app.toast_message.as_ref().unwrap();
+        assert!(msg.contains("import the disc"));
+        assert!(is_error);
     }
 }
