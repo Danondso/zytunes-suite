@@ -195,7 +195,7 @@ Inside the stem settings panel (`o`):
 | Key | Action |
 |-----|--------|
 | `i` | Always responds — opens the import overlay when a disc is identified, otherwise toasts one of: "No optical drive detected" (no drive on the system) / "Insert a CD to import" (drive empty) / "Cannot import — {reason}" (TOC read but MB lookup failed — common reason: `musicbrainz_user_agent` not configured) |
-| `c` (during rip) | Cancel the active rip (SIGTERMs ffmpeg, skips remaining tracks). Falls through to `c` for connect when no rip is running |
+| `c` (during rip) | Cancel the active rip (stops the encoder and, on Linux, the disc read; skips remaining tracks). Falls through to `c` for connect when no rip is running |
 
 In the CD view (the browser's keys — Tab, `a`, `/`, `s`… — do nothing there; app-wide keys such as `v`, `?`, Space, `n`/`p` keep working):
 
