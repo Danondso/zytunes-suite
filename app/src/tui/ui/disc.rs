@@ -198,7 +198,7 @@ pub(super) fn draw_disc_view(f: &mut Frame, app: &App, area: Rect) {
         draw_hud(f, t, disc, app, since_intro, frame, header[1]);
     }
 
-    draw_disc_table(f, t, disc, ripping, frame, parts[1]);
+    draw_disc_table(f, t, disc, app.playing_disc_row(), ripping, frame, parts[1]);
 }
 
 fn margin_x(x: u16) -> ratatui::layout::Margin {
@@ -419,11 +419,12 @@ fn draw_disc_table(
     f: &mut Frame,
     t: &Theme,
     disc: &DiscSession,
+    playing_row: Option<usize>,
     ripping: bool,
     frame: usize,
     area: Rect,
 ) {
-    let header = Row::new(["  #", "TITLE", "TIME", "STATUS"]).style(
+    let header = Row::new(["   #", "TITLE", "TIME", "STATUS"]).style(
         Style::default()
             .fg(t.header_text)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -433,10 +434,15 @@ fn draw_disc_table(
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let marker = if i == disc.cursor { "►" } else { " " };
+            let cursor = if i == disc.cursor { "►" } else { " " };
+            let marker = if playing_row == Some(i) {
+                format!("{cursor}♪")
+            } else {
+                format!("{cursor} ")
+            };
             let bg = if i % 2 == 1 { t.alt_row_bg } else { t.main_bg };
             Row::new(vec![
-                Cell::from(format!("{marker} {:02}", row.position)),
+                Cell::from(format!("{marker}{:02}", row.position)),
                 Cell::from(row.title.clone()),
                 Cell::from(row.length_ms.map(format_ms).unwrap_or_default()),
                 status_cell(t, row, ripping, frame),

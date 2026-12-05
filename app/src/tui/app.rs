@@ -328,6 +328,29 @@ pub struct NowPlaying {
     /// play time so per-frame rendering stays cheap. Empty string when no
     /// metadata is available.
     pub metadata_marquee: String,
+    /// Where this session's rows play from. Next / previous / auto-advance
+    /// stay within it.
+    pub origin: PlayOrigin,
+}
+
+/// Where a playback session's tracks come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayOrigin {
+    /// Files: each row plays its `location` (library, device-mode and
+    /// playlist rows alike).
+    Files,
+    /// The audio CD in the drive: each row plays its `track_number` off
+    /// this disc. Rows have no `location`, so no library ID, no play
+    /// counts, and no stems.
+    Cd(Arc<CdOrigin>),
+}
+
+/// The disc a [`PlayOrigin::Cd`] session reads.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CdOrigin {
+    pub drive: PathBuf,
+    pub toc: zytunes::cd::discid::DiscToc,
+    pub mb_disc_id: String,
 }
 
 /// Where the stem-mode flow currently is. Rendered as one line in the
@@ -4081,6 +4104,7 @@ impl App {
             counted: false,
             year,
             metadata_marquee,
+            origin: PlayOrigin::Files,
         });
     }
 
@@ -4149,8 +4173,9 @@ impl App {
         if let Some(ref np) = self.now_playing {
             let next_idx = np.track_index + 1;
             let playlist = Arc::clone(&np.playlist);
+            let origin = np.origin.clone();
             if next_idx < playlist.len() {
-                self.play_from_playlist(next_idx, playlist, audio_tx);
+                self.play_from_playlist(next_idx, playlist, origin, audio_tx);
             } else {
                 // End of playlist
                 self.reset_stems_for_track_change();
@@ -4173,12 +4198,13 @@ impl App {
         }
         if let Some(ref np) = self.now_playing {
             let playlist = Arc::clone(&np.playlist);
+            let origin = np.origin.clone();
             let index = if restart {
                 np.track_index
             } else {
                 np.track_index - 1
             };
-            self.play_from_playlist(index, playlist, audio_tx);
+            self.play_from_playlist(index, playlist, origin, audio_tx);
         }
     }
 
@@ -4193,12 +4219,18 @@ impl App {
         &mut self,
         index: usize,
         playlist: Arc<[TrackInfo]>,
+        origin: PlayOrigin,
         audio_tx: &mpsc::Sender<AudioCommand>,
     ) {
         let track = playlist[index].clone();
-        let path = match &track.location {
-            Some(p) => p.clone(),
-            None => {
+        let command = match (&origin, &track.location, track.track_number) {
+            (PlayOrigin::Cd(cd), _, Some(n)) => AudioCommand::PlayCd {
+                drive: cd.drive.clone(),
+                toc: cd.toc.clone(),
+                track: u8::try_from(n).unwrap_or(u8::MAX),
+            },
+            (PlayOrigin::Files, Some(p), _) => AudioCommand::Play { path: p.clone() },
+            _ => {
                 self.set_toast("No file path for this track".into(), true);
                 return;
             }
@@ -4206,7 +4238,7 @@ impl App {
         let (lib_track, track_id) = self.resolved_play(&track);
         let (year, metadata_marquee) = build_now_playing_metadata(lib_track.as_ref());
         self.reset_stems_for_track_change();
-        let _ = audio_tx.send(AudioCommand::Play { path });
+        let _ = audio_tx.send(command);
         self.now_playing = Some(NowPlaying {
             track_name: track.name.clone(),
             artist: track.artist.clone(),
@@ -4221,6 +4253,7 @@ impl App {
             counted: false,
             year,
             metadata_marquee,
+            origin,
         });
     }
 
@@ -4435,6 +4468,13 @@ impl App {
     /// and both play paths bail on that), so a library track playing
     /// while the user inspects Device view is still splittable.
     fn request_stems(&mut self) {
+        if self.playing_cd().is_some() {
+            self.set_toast(
+                "Stems split library tracks — import the disc first (i)".into(),
+                true,
+            );
+            return;
+        }
         let Some(path) = self.playing_track_path() else {
             self.set_toast(
                 "Play a track first — M splits the playing track".into(),
@@ -6474,6 +6514,9 @@ impl App {
 
         let count = positions.len();
         let label = overlay.current_release_label();
+        // The rip needs the drive to itself: two reads make it seek back
+        // and forth.
+        self.stop_cd_playback();
         self.cd.begin_rip(&req.release, &positions);
         self.pending_bg_commands
             .push(crate::background::BgCommand::RipAndImport(Box::new(req)));
@@ -10632,6 +10675,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         app.show_player = None;
         assert!(!app.should_show_player(19));
@@ -10655,6 +10699,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         app.show_player = Some(false);
         assert!(!app.should_show_player(100));
@@ -10679,6 +10724,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         app.show_player = Some(true);
         assert!(app.should_show_player(12));
@@ -10744,6 +10790,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         app
     }
@@ -11129,6 +11176,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         app.handle_audio_event(
             AudioEvent::Position {
@@ -12101,6 +12149,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
     }
 
@@ -13072,6 +13121,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         app
     }
@@ -15909,6 +15959,7 @@ mod tests {
             counted: false,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         app.stems.for_path = Some(old1.to_string_lossy().into_owned());
 
@@ -16523,6 +16574,7 @@ mod tests {
             counted: true,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         let (tx, _rx) = mpsc::channel();
         app.next_track(&tx);
@@ -16589,6 +16641,7 @@ mod tests {
             counted: true,
             year: None,
             metadata_marquee: String::new(),
+            origin: PlayOrigin::Files,
         });
         let (tx, _rx) = mpsc::channel();
         app.next_track(&tx);

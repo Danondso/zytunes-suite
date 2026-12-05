@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -8,7 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rodio::{Decoder, DeviceSinkBuilder, Player};
+use zytunes::cd::discid::DiscToc;
 use zytunes::stems::{StemGains, StemSet};
+
+#[path = "audio/cd_source.rs"]
+pub mod cd_source;
+use cd_source::CdSource;
 
 #[path = "audio/stem_mix.rs"]
 pub mod stem_mix;
@@ -31,6 +36,14 @@ const RODIO_NATIVE: &[&str] = &[
 pub enum AudioCommand {
     Play {
         path: String,
+    },
+    /// Play track `track` of the audio CD in `drive` from the start.
+    /// Linux streams it off the drive ([`CdSource`]); macOS plays the
+    /// AIFF file the OS mounts for it.
+    PlayCd {
+        drive: PathBuf,
+        toc: DiscToc,
+        track: u8,
     },
     /// Gaplessly replace the playing source at its current position —
     /// the stem-mode entry/exit transition. Unlike Play+Scrub, the
@@ -190,6 +203,38 @@ fn apply_retarget(current: Option<&mut NowSource>, old: &str, new: String) {
 enum NowSource {
     File(String),
     Stems(Box<StemSet>, StemGains),
+    /// A track read straight off the disc (Linux).
+    Cd {
+        drive: PathBuf,
+        toc: DiscToc,
+        track: u8,
+    },
+}
+
+/// Open CD track `track`, positioned `at` into it. macOS plays the AIFF
+/// file the OS mounts for the track (an ordinary `File` source from
+/// there on); elsewhere the track streams off the drive.
+fn open_cd(
+    drive: &Path,
+    toc: &DiscToc,
+    track: u8,
+    at: Duration,
+) -> Result<(NowSource, Box<dyn rodio::Source + Send>), String> {
+    if cfg!(target_os = "macos") {
+        let aiff = zytunes::cd::rip::find_macos_cd_aiff(track)
+            .ok_or("audio CD not mounted under /Volumes")?;
+        let path = aiff.to_string_lossy().into_owned();
+        let decoder = build_decoder(&path)?;
+        Ok((NowSource::File(path), Box::new(seek_source(decoder, at))))
+    } else {
+        let source = CdSource::open(drive, toc, track, at)?;
+        let now = NowSource::Cd {
+            drive: drive.to_path_buf(),
+            toc: toc.clone(),
+            track,
+        };
+        Ok((now, Box::new(source)))
+    }
 }
 
 /// Open and decode `path`, containing the panics rodio/symphonia can
@@ -329,6 +374,33 @@ pub fn spawn(
                     playing = true;
                     current = Some(NowSource::File(play_path));
                     player = Some(new_player);
+                }
+                Ok(AudioCommand::PlayCd { drive, toc, track }) => {
+                    // Stop first: the old source may be another track of
+                    // the same disc, and two reads on one drive make it
+                    // seek back and forth.
+                    if let Some(old) = player.take() {
+                        old.stop();
+                    }
+                    playing = false;
+                    // Blocks while the drive spins up (bounded by
+                    // `CdSource`'s timeout); commands queue meanwhile.
+                    match open_cd(&drive, &toc, track, Duration::ZERO) {
+                        Ok((now, source)) => {
+                            let new_player = Player::connect_new(device_sink.mixer());
+                            wave.clear();
+                            append_live(&new_player, source, &wave);
+                            play_start = Instant::now();
+                            paused_elapsed = Duration::ZERO;
+                            playing = true;
+                            current = Some(now);
+                            player = Some(new_player);
+                        }
+                        Err(e) => {
+                            current = None;
+                            let _ = event_tx.send(AudioEvent::PlaybackError(e));
+                        }
+                    }
                 }
                 Ok(AudioCommand::SwapSource { target }) => {
                     use rodio::Source;
@@ -474,7 +546,33 @@ pub fn spawn(
                     // phantom Playing state with no player — the old
                     // silent-swallow here wedged the UI with a forever-
                     // advancing clock and no possible TrackEnded.
-                    if let Some(ref src) = current {
+                    if let Some(NowSource::Cd { drive, toc, track }) = &current {
+                        // A disc seek reopens the read at the new spot.
+                        // Unlike a file, the old read goes first: two
+                        // reads on one drive thrash it. So a failed
+                        // reopen ends playback rather than leaving the
+                        // old position playing.
+                        if let Some(old) = player.take() {
+                            old.stop();
+                        }
+                        match CdSource::open(drive, toc, *track, new_pos) {
+                            Ok(source) => {
+                                let new_player = Player::connect_new(device_sink.mixer());
+                                if !playing {
+                                    new_player.pause();
+                                }
+                                append_live(&new_player, source, &wave);
+                                paused_elapsed = new_pos;
+                                play_start = Instant::now();
+                                player = Some(new_player);
+                            }
+                            Err(e) => {
+                                playing = false;
+                                current = None;
+                                let _ = event_tx.send(AudioEvent::PlaybackError(e));
+                            }
+                        }
+                    } else if let Some(ref src) = current {
                         let new_player = Player::connect_new(device_sink.mixer());
                         if !playing {
                             new_player.pause();
@@ -486,6 +584,8 @@ pub fn spawn(
                                 build_stem_mixer(stems, gains, new_pos)
                                     .map(|m| append_live(&new_player, m, &wave))
                             }
+                            // Taken by the disc branch above.
+                            NowSource::Cd { .. } => Err("CD seek took the file path".into()),
                         };
                         match appended {
                             Ok(()) => {
