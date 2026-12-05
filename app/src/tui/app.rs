@@ -15,6 +15,7 @@ mod scan_phrase;
 #[path = "tag_manager.rs"]
 pub mod tag_manager;
 
+pub use disc::release_details;
 pub use disc_state::{CdState, DiscPhase, DiscRow, DiscSession, RowStatus};
 pub use import::{effective_position, ImportField, ImportOverlay};
 pub use playlists::{
@@ -6389,7 +6390,7 @@ impl App {
                 primary,
                 alternates,
             }) => {
-                self.import_overlay = Some(ImportOverlay::new(
+                let mut overlay = ImportOverlay::new(
                     drive.clone(),
                     toc.clone(),
                     mb_disc_id.clone(),
@@ -6397,14 +6398,39 @@ impl App {
                     alternates.clone(),
                     self.default_rip_fidelity,
                     self.auto_eject_default,
-                ));
+                );
+                // Open on the match the CD view shows (`[` / `]` there).
+                if let Some(disc) = self
+                    .cd
+                    .disc
+                    .as_ref()
+                    .filter(|d| &d.mb_disc_id == mb_disc_id)
+                {
+                    overlay.select_release(disc.match_idx);
+                }
+                self.import_overlay = Some(overlay);
             }
         }
     }
 
     /// Close the import overlay without starting a rip.
+    /// A match picked in the overlay with `[` / `]` stays the CD view's.
     pub fn close_import_overlay(&mut self) {
-        self.import_overlay = None;
+        if let Some(overlay) = self.import_overlay.take() {
+            self.keep_overlay_match(&overlay);
+        }
+    }
+
+    /// Carry the overlay's release choice back to the CD view's session.
+    fn keep_overlay_match(&mut self, overlay: &ImportOverlay) {
+        if let Some(disc) = self
+            .cd
+            .disc
+            .as_mut()
+            .filter(|d| d.mb_disc_id == overlay.mb_disc_id)
+        {
+            disc.choose_match(overlay.release_idx);
+        }
     }
 
     /// Confirm import — build a `RipAndImportRequest` from the overlay
@@ -6507,6 +6533,7 @@ impl App {
             return;
         }
 
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let req = RipAndImportRequest {
             drive: overlay.drive.clone(),
             toc: overlay.toc.clone(),
@@ -6516,6 +6543,7 @@ impl App {
             dest_dir,
             auto_eject: overlay.auto_eject,
             compute_acoustid_fingerprint: self.acoustid_fingerprint,
+            cancel: Arc::clone(&cancel),
         };
 
         let count = positions.len();
@@ -6523,11 +6551,13 @@ impl App {
         // The rip needs the drive to itself: two reads make it seek back
         // and forth.
         self.stop_cd_playback();
-        self.cd.begin_rip(&req.release, &positions, req.auto_eject);
+        // Closed first: the rip's own titles are the last word on the rows.
+        self.close_import_overlay();
+        self.cd
+            .begin_rip(&req.release, &positions, req.auto_eject, cancel);
         self.pending_bg_commands
             .push(crate::background::BgCommand::RipAndImport(Box::new(req)));
         self.set_toast(format!("Ripping {count} tracks from {label}…"), false);
-        self.close_import_overlay();
     }
 
     /// Resolve the directory ripped tracks land in. Returns the
@@ -6537,15 +6567,14 @@ impl App {
         self.music_root()
     }
 
-    /// Cancel an in-flight rip. Sends `BgCommand::CancelRip`. The worker
-    /// trips its cancel flag between tracks and `rip_track_cancellable`
-    /// kills the active ffmpeg child.
+    /// Cancel an in-flight rip by setting its cancel flag, which the
+    /// worker checks between tracks and `rip_track_cancellable` checks
+    /// while a track rips (killing its ffmpeg and disc read).
     pub fn cancel_rip(&mut self) {
-        if self.cd.rip.is_none() {
+        let Some(rip) = &self.cd.rip else {
             return;
-        }
-        self.pending_bg_commands
-            .push(crate::background::BgCommand::CancelRip);
+        };
+        rip.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         self.set_toast("Cancelling rip…".into(), false);
     }
 
@@ -6680,6 +6709,7 @@ impl App {
         self.pending_bg_commands.push(BgCommand::DetectCd {
             mb_base_url: self.mb_base_url.clone(),
             mb_user_agent: self.mb_user_agent.clone(),
+            relookup: false,
         });
     }
 
@@ -12610,6 +12640,7 @@ mod tests {
             BgCommand::DetectCd {
                 mb_base_url,
                 mb_user_agent,
+                relookup: false,
             } => {
                 assert_eq!(mb_base_url.as_deref(), Some("http://localhost:5000/ws/2"));
                 assert_eq!(mb_user_agent.as_deref(), Some("test/1 (a@b)"));
@@ -13050,6 +13081,7 @@ mod tests {
             total: 1,
             elapsed_ms: 0,
             errors: vec![],
+            cancel: Default::default(),
         });
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Complete {
             ripped: 1,
@@ -13079,6 +13111,7 @@ mod tests {
             total: 3,
             elapsed_ms: 0,
             errors: vec![],
+            cancel: Default::default(),
         });
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Complete {
             ripped: 0,
@@ -13104,6 +13137,7 @@ mod tests {
             total: 3,
             elapsed_ms: 0,
             errors: vec![],
+            cancel: Default::default(),
         });
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Complete {
             ripped: 3,
@@ -13128,6 +13162,7 @@ mod tests {
             total: 5,
             elapsed_ms: 0,
             errors: vec!["track 3: disk read".into()],
+            cancel: Default::default(),
         });
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Complete {
             ripped: 4,
@@ -14533,27 +14568,22 @@ mod tests {
     }
 
     #[test]
-    fn cancel_rip_emits_cancel_command_only_when_rip_active() {
+    fn cancel_rip_sets_the_running_rips_flag() {
         let mut app = App::new();
-        // No active rip — no command queued.
+        // No active rip: nothing to cancel, no toast.
         app.cancel_rip();
-        assert!(app
-            .pending_bg_commands
-            .iter()
-            .all(|c| !matches!(c, BgCommand::CancelRip)));
-        // Active rip — command queued.
+        assert!(app.toast_message.is_none());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         app.cd.rip = Some(RipProgressState {
             position: 1,
             current: 1,
             total: 3,
             elapsed_ms: 0,
             errors: vec![],
+            cancel: Arc::clone(&cancel),
         });
         app.cancel_rip();
-        assert!(app
-            .pending_bg_commands
-            .iter()
-            .any(|c| matches!(c, BgCommand::CancelRip)));
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// Regression: Ctrl-C must bubble through the overlay to the main

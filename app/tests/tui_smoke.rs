@@ -281,3 +281,91 @@ fn disc_view_flow() {
     assert!(frame.contains("DISC EJECTED"));
     insta::assert_snapshot!("disc_view_ejected", frame);
 }
+
+/// Two pressings of the disc: `]` shows the other one's details, and the
+/// popup opens on it.
+#[test]
+fn disc_view_match_picker() {
+    use zytunes::background::CdStatusEvent;
+    let mut h = Harness::new(120, 40);
+    h.push_event(BgEvent::LibraryLoaded(Ok(Box::new(MockLibrary::small()))));
+    h.step();
+    let CdStatusEvent::Identified {
+        drive,
+        toc,
+        mb_disc_id,
+        primary,
+        ..
+    } = identified_disc()
+    else {
+        unreachable!()
+    };
+    let mut other = (*primary).clone();
+    other.id = "r2".into();
+    other.country = Some("JP".into());
+    other.date = Some("1994-03-02".into());
+    other.barcode = Some("4988001234567".into());
+    h.push_event(BgEvent::CdStatus(CdStatusEvent::Identified {
+        drive,
+        toc,
+        mb_disc_id,
+        primary,
+        alternates: vec![other],
+    }));
+    h.step();
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Esc);
+    for _ in 0..40 {
+        h.tick();
+    }
+    h.key(KeyCode::Char(']'));
+    h.step();
+    let frame = h.render();
+    assert!(frame.contains("MATCH 2/2"));
+    assert!(frame.contains("JP · 1994-03-02 · 4988001234567"));
+    insta::assert_snapshot!("disc_view_match_picker", frame);
+    h.key(KeyCode::Char('i'));
+    assert_eq!(
+        h.app.import_overlay.as_ref().unwrap().current_release().id,
+        "r2"
+    );
+}
+
+/// A lookup that failed says why on the view, and `R` asks again.
+#[test]
+fn disc_view_lookup_failed() {
+    use zytunes::background::CdStatusEvent;
+    let mut h = Harness::new(120, 40);
+    h.push_event(BgEvent::LibraryLoaded(Ok(Box::new(MockLibrary::small()))));
+    h.step();
+    let CdStatusEvent::Identified {
+        drive,
+        toc,
+        mb_disc_id,
+        ..
+    } = identified_disc()
+    else {
+        unreachable!()
+    };
+    h.push_event(BgEvent::CdStatus(CdStatusEvent::UnknownDisc {
+        drive,
+        toc,
+        mb_disc_id,
+        reason: "MusicBrainz lookup failed: transport error: timed out reading response".into(),
+    }));
+    h.step();
+    h.key(KeyCode::Char('v'));
+    for _ in 0..40 {
+        h.tick();
+    }
+    h.step();
+    let frame = h.render();
+    assert!(frame.contains("R TO ASK AGAIN"));
+    assert!(frame.contains("timed out reading response"));
+    insta::assert_snapshot!("disc_view_lookup_failed", frame);
+    h.key(KeyCode::Char('R'));
+    assert!(h
+        .drain_commands()
+        .iter()
+        .any(|c| matches!(c, BgCommand::DetectCd { relookup: true, .. })));
+}

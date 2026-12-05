@@ -303,6 +303,16 @@ impl ImportOverlay {
         out
     }
 
+    /// Open on the release at `idx` (the match the CD view shows). Out of
+    /// range is ignored.
+    pub fn select_release(&mut self, idx: usize) {
+        if idx < self.releases.len() && idx != self.release_idx {
+            self.release_idx = idx;
+            self.switch_release();
+            self.disarm_overwrite();
+        }
+    }
+
     fn switch_release(&mut self) {
         self.track_cursor = 0;
         self.reset_selection_for_current_release();

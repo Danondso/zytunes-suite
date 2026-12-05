@@ -183,14 +183,24 @@ pub(super) fn draw_disc_view(f: &mut Frame, app: &App, area: Rect) {
     let ripping = app.cd.rip.is_some();
 
     let header_h = if inner.height >= 14 {
-        CANVAS_H as u16 + 1
+        CANVAS_H as u16
     } else {
         0
     };
+    // The row under the drive: a gap, or the detail line when there is one.
+    let detail = detail_line(t, disc, app);
+    let gap = u16::from(header_h > 0 || detail.is_some());
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(header_h), Constraint::Min(3)])
+        .constraints([
+            Constraint::Length(header_h),
+            Constraint::Length(gap),
+            Constraint::Min(3),
+        ])
         .split(inner);
+    if let Some(line) = detail {
+        f.render_widget(Paragraph::new(line), parts[1].inner(margin_x(1)));
+    }
 
     if header_h > 0 {
         let show_drive = inner.width as usize >= CANVAS_W + 30;
@@ -208,7 +218,41 @@ pub(super) fn draw_disc_view(f: &mut Frame, app: &App, area: Rect) {
         draw_hud(f, t, disc, app, since_intro, frame, header[1]);
     }
 
-    draw_disc_table(f, t, disc, app.playing_disc_row(), ripping, frame, parts[1]);
+    draw_disc_table(f, t, disc, app.playing_disc_row(), ripping, frame, parts[2]);
+}
+
+/// The full-width line under the drive: why a lookup failed, or which of
+/// several MusicBrainz matches the rows show. `None` when neither applies.
+fn detail_line(t: &Theme, disc: &DiscSession, app: &App) -> Option<Line<'static>> {
+    let dim = Style::default().fg(t.dim_text);
+    match &disc.phase {
+        DiscPhase::Unknown { reason } => {
+            // A server's error body can run to many lines; the first says it.
+            let first = reason.lines().next().unwrap_or_default();
+            Some(Line::from(vec![
+                Span::styled(format!("✗ {first}"), t.error()),
+                Span::styled("  R asks again", dim),
+            ]))
+        }
+        _ if disc.matches.len() > 1 && app.cd.rip.is_none() => {
+            let details = disc
+                .current_match()
+                .map(crate::app::release_details)
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "no country / date / barcode".into());
+            Some(Line::from(vec![
+                Span::styled(
+                    format!("MATCH {}/{} ", disc.match_idx + 1, disc.matches.len()),
+                    Style::default()
+                        .fg(t.accent_secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(details, Style::default().fg(t.header_text)),
+                Span::styled("  [ ] other match", dim),
+            ]))
+        }
+        _ => None,
+    }
 }
 
 fn margin_x(x: u16) -> ratatui::layout::Margin {
@@ -407,8 +451,8 @@ fn draw_hud(
                     Style::default().fg(t.header_text)
                 },
             ),
-            DiscPhase::Unknown { reason } => Span::styled(
-                format!("✗ UNKNOWN DISC — {reason}"),
+            DiscPhase::Unknown { .. } => Span::styled(
+                "✗ UNKNOWN DISC — R TO ASK AGAIN",
                 t.error().add_modifier(Modifier::BOLD),
             ),
         }
@@ -459,10 +503,7 @@ fn draw_hud(
         )),
         Line::from(Span::raw(artist.to_owned())),
         counters,
-        Line::from(Span::styled(
-            format!("DISC ID {}", disc.mb_disc_id),
-            Style::default().fg(t.dim_text),
-        )),
+        Line::from(Span::styled(format!("DISC ID {}", disc.mb_disc_id), dim)),
     ];
     f.render_widget(Paragraph::new(lines), area);
 }

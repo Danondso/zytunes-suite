@@ -12,6 +12,8 @@
 //! keeps coming back from the poll, so a re-detect never wipes the rows'
 //! rip results.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Instant;
 
 use zytunes::cd::discid::DiscToc;
@@ -39,8 +41,9 @@ pub struct CdState {
     /// settles it — not by a `Reading`, which only means the lookup has
     /// started. Prevents stacking duplicate commands.
     pub detect_in_flight: bool,
-    /// Active rip progress. `Some` while a `RipAndImport` is running;
-    /// cleared on `RipEvent::Complete`.
+    /// Active rip progress. `Some` from the moment a `RipAndImport` is
+    /// dispatched (so `c` cancels it before its first track starts) until
+    /// `RipEvent::Complete`.
     pub rip: Option<RipProgressState>,
     /// The disc in the drive, once its TOC has been read. `None` with no
     /// drive, an empty drive, or an unreadable disc.
@@ -74,6 +77,8 @@ pub struct RipProgressState {
     /// Track-level errors collected during the rip. Surfaced in the
     /// completion toast so the user can re-attempt failed tracks.
     pub errors: Vec<String>,
+    /// The rip's cancel flag, shared with the worker running it.
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// What a finished rip reports back to `App` for its toast and log.
@@ -133,6 +138,12 @@ pub struct DiscSession {
     /// titles are then the release the user picked, and a later poll's
     /// primary match must not overwrite them.
     titles_from_import: bool,
+    /// Every release MusicBrainz matched the disc to, best first (empty
+    /// until identified).
+    pub matches: Vec<Release>,
+    /// The match the view shows and the import popup opens on; `[` / `]`
+    /// on the view change it. Always `< matches.len()` once identified.
+    pub match_idx: usize,
 }
 
 /// One track of the disc in the drive.
@@ -203,6 +214,8 @@ impl DiscSession {
             eject_after_rip: false,
             ejected_at: None,
             titles_from_import: false,
+            matches: Vec::new(),
+            match_idx: 0,
         }
     }
 
@@ -224,6 +237,40 @@ impl DiscSession {
                 row.title = t.title.clone();
             }
         }
+    }
+
+    /// Show the next (`forward`) or previous MusicBrainz match: the rows
+    /// retitle to it, and the import popup opens on it. `false` when there
+    /// is nothing to cycle (fewer than two matches).
+    pub fn cycle_match(&mut self, forward: bool) -> bool {
+        let n = self.matches.len();
+        if n < 2 {
+            return false;
+        }
+        self.choose_match(if forward {
+            (self.match_idx + 1) % n
+        } else {
+            (self.match_idx + n - 1) % n
+        });
+        true
+    }
+
+    /// Make match `idx` the one shown (rows retitled to it). An explicit
+    /// choice outranks the titles of an earlier import. Choosing the match
+    /// already shown, or one out of range, changes nothing.
+    pub fn choose_match(&mut self, idx: usize) {
+        if idx == self.match_idx || idx >= self.matches.len() {
+            return;
+        }
+        self.match_idx = idx;
+        let chosen = self.matches[idx].clone();
+        self.set_titles(&chosen);
+        self.titles_from_import = false;
+    }
+
+    /// The match shown, when the disc is identified.
+    pub fn current_match(&self) -> Option<&Release> {
+        self.matches.get(self.match_idx)
     }
 
     fn row_mut(&mut self, position: u32) -> Option<&mut DiscRow> {
@@ -255,19 +302,26 @@ impl CdState {
                 toc,
                 mb_disc_id,
             } => {
-                self.session_for(drive, toc, mb_disc_id);
+                // A disc seen before only reads again when its lookup is
+                // retried (`R`): show that it is being asked again.
+                self.session_for(drive, toc, mb_disc_id).phase = DiscPhase::Reading;
             }
             CdStatusEvent::Identified {
                 drive,
                 toc,
                 mb_disc_id,
                 primary,
-                ..
+                alternates,
             } => {
                 let disc = self.session_for(drive, toc, mb_disc_id);
                 disc.phase = DiscPhase::Identified;
+                disc.matches = std::iter::once((**primary).clone())
+                    .chain(alternates.iter().cloned())
+                    .collect();
+                disc.match_idx = disc.match_idx.min(disc.matches.len() - 1);
                 if !disc.titles_from_import {
-                    disc.set_titles(primary);
+                    let chosen = disc.matches[disc.match_idx].clone();
+                    disc.set_titles(&chosen);
                 }
             }
             CdStatusEvent::UnknownDisc {
@@ -323,10 +377,25 @@ impl CdState {
         disc
     }
 
-    /// A rip of `positions` from `release` was dispatched: the rows take
+    /// A rip of `positions` from `release` was dispatched: the rip is
+    /// running from here on (cancellable through `cancel`), the rows take
     /// the chosen release's titles, the selected ones queue, and earlier
     /// results on the others stay. `auto_eject` is the rip's own choice.
-    pub fn begin_rip(&mut self, release: &Release, positions: &[u32], auto_eject: bool) {
+    pub fn begin_rip(
+        &mut self,
+        release: &Release,
+        positions: &[u32],
+        auto_eject: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        self.rip = Some(RipProgressState {
+            position: 0,
+            current: 0,
+            total: positions.len(),
+            elapsed_ms: 0,
+            errors: Vec::new(),
+            cancel,
+        });
         let Some(disc) = self.disc.as_mut() else {
             return;
         };
@@ -348,13 +417,18 @@ impl CdState {
                 current,
                 total,
             } => {
-                let errors = self.rip.take().map(|r| r.errors).unwrap_or_default();
+                let (errors, cancel) = self
+                    .rip
+                    .take()
+                    .map(|r| (r.errors, r.cancel))
+                    .unwrap_or_default();
                 self.rip = Some(RipProgressState {
                     position,
                     current,
                     total,
                     elapsed_ms: 0,
                     errors,
+                    cancel,
                 });
                 self.set_row_status(position, RowStatus::Ripping { elapsed_ms: 0 });
                 None
@@ -527,6 +601,17 @@ pub(crate) mod fixtures {
             .collect()
     }
 
+    /// Identified with two matches: `r1` (A, B, C) then `r2` (X, Y, Z).
+    pub(crate) fn two_matches(id: &str) -> CdStatusEvent {
+        CdStatusEvent::Identified {
+            drive: drive(),
+            toc: toc(),
+            mb_disc_id: id.into(),
+            primary: Box::new(release("r1", &["A", "B", "C"])),
+            alternates: vec![release("r2", &["X", "Y", "Z"])],
+        }
+    }
+
     pub(crate) fn titles(cd: &CdState) -> Vec<String> {
         cd.disc
             .as_ref()
@@ -542,6 +627,63 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn matches_cycle_retitle_the_rows_and_survive_the_poll() {
+        let mut cd = CdState::default();
+        cd.apply_status(two_matches("d1"));
+        let disc = cd.disc.as_mut().unwrap();
+        assert_eq!(disc.matches.len(), 2);
+        assert!(disc.cycle_match(true));
+        assert_eq!(disc.current_match().unwrap().id, "r2");
+        assert_eq!(titles(&cd), ["X", "Y", "Z"]);
+
+        // The poll re-sends the same answer: the choice stays.
+        cd.apply_status(two_matches("d1"));
+        assert_eq!(cd.disc.as_ref().unwrap().match_idx, 1);
+        assert_eq!(titles(&cd), ["X", "Y", "Z"]);
+
+        // Backwards wraps.
+        let disc = cd.disc.as_mut().unwrap();
+        assert!(disc.cycle_match(false));
+        assert!(disc.cycle_match(false));
+        assert_eq!(disc.match_idx, 1);
+    }
+
+    #[test]
+    fn a_single_match_has_nothing_to_cycle() {
+        let mut cd = CdState::default();
+        cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
+        assert!(!cd.disc.as_mut().unwrap().cycle_match(true));
+        assert_eq!(titles(&cd), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn a_fresh_answer_with_fewer_matches_keeps_the_index_in_range() {
+        let mut cd = CdState::default();
+        cd.apply_status(two_matches("d1"));
+        cd.disc.as_mut().unwrap().cycle_match(true);
+        cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
+        let disc = cd.disc.as_ref().unwrap();
+        assert_eq!(disc.match_idx, 0);
+        assert_eq!(disc.current_match().unwrap().id, "r1");
+    }
+
+    #[test]
+    fn a_retried_lookup_shows_the_disc_as_reading_again() {
+        let mut cd = CdState::default();
+        cd.apply_status(CdStatusEvent::UnknownDisc {
+            drive: drive(),
+            toc: toc(),
+            mb_disc_id: "d1".into(),
+            reason: "MusicBrainz lookup failed: transport error".into(),
+        });
+        cd.apply_status(reading("d1"));
+        assert_eq!(cd.disc.as_ref().unwrap().phase, DiscPhase::Reading);
+        cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
+        assert_eq!(cd.disc.as_ref().unwrap().phase, DiscPhase::Identified);
+        assert_eq!(titles(&cd), ["A", "B", "C"]);
+    }
 
     #[test]
     fn reading_starts_a_session_from_the_toc_and_keeps_the_poll_in_flight() {
@@ -640,7 +782,12 @@ mod tests {
     fn rip_moves_rows_through_queued_ripping_and_done_or_failed() {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
-        cd.begin_rip(&release("r2", &["A2", "B2", "C2"]), &[1, 3], false);
+        cd.begin_rip(
+            &release("r2", &["A2", "B2", "C2"]),
+            &[1, 3],
+            false,
+            Default::default(),
+        );
         assert_eq!(titles(&cd), ["A2", "B2", "C2"], "chosen release wins");
         assert_eq!(
             statuses(&cd),
@@ -699,7 +846,12 @@ mod tests {
     fn cancel_returns_the_cancelled_and_unreached_tracks_to_idle() {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
-        cd.begin_rip(&release("r1", &["A", "B", "C"]), &[1, 2, 3], false);
+        cd.begin_rip(
+            &release("r1", &["A", "B", "C"]),
+            &[1, 2, 3],
+            false,
+            Default::default(),
+        );
         cd.apply_rip_event(RipEvent::Started {
             position: 1,
             current: 1,
@@ -758,7 +910,12 @@ mod tests {
     fn the_rip_records_its_own_eject_choice_until_it_completes() {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
-        cd.begin_rip(&release("r1", &["A", "B", "C"]), &[1], true);
+        cd.begin_rip(
+            &release("r1", &["A", "B", "C"]),
+            &[1],
+            true,
+            Default::default(),
+        );
         assert!(cd.disc.as_ref().unwrap().eject_after_rip);
         cd.apply_rip_event(RipEvent::Complete {
             ripped: 1,
