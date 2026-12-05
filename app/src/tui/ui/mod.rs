@@ -350,6 +350,7 @@ pub(crate) fn show_cd_status_bar(app: &App) -> bool {
         app.cd.last_status,
         Some(
             CdStatusEvent::NoMedia { .. }
+                | CdStatusEvent::Reading { .. }
                 | CdStatusEvent::UnknownDisc { .. }
                 | CdStatusEvent::Identified { .. }
         )
@@ -399,6 +400,10 @@ pub(crate) fn draw_cd_status_bar(f: &mut Frame, app: &App, area: Rect) {
         CdStatusEvent::NoMedia { drive } => Line::from(vec![
             Span::styled("CD ", Style::default().fg(theme.accent_secondary)),
             Span::raw(format!("{} — no disc", drive.name)),
+        ]),
+        CdStatusEvent::Reading { drive, .. } => Line::from(vec![
+            Span::styled("CD ", Style::default().fg(theme.accent_secondary)),
+            Span::raw(format!("{} — looking up disc…", drive.name)),
         ]),
         CdStatusEvent::UnknownDisc { drive, reason, .. } => Line::from(vec![
             Span::styled("CD ", Style::default().fg(theme.accent_secondary)),

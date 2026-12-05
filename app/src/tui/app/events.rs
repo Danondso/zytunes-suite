@@ -9,7 +9,8 @@
 
 use zytunes::mtp::parse::DeviceEntry;
 
-use super::{App, BrowseMode, DeviceStatus, RipProgressState, StemStatus, SyncStatus};
+use super::disc::RipSummary;
+use super::{App, BrowseMode, DeviceStatus, StemStatus, SyncStatus};
 use crate::audio::AudioCommand;
 use crate::background::{BgCommand, BgEvent, DeviceInfo, StorageInfo};
 
@@ -129,10 +130,7 @@ impl App {
                 self.device.acquired_items = count;
             }
             BgEvent::PlaylistImported { name, summary } => self.on_playlist_imported(name, summary),
-            BgEvent::CdStatus(status) => {
-                self.cd.detect_in_flight = false;
-                self.cd.last_status = Some(status);
-            }
+            BgEvent::CdStatus(status) => self.cd.apply_status(status),
             BgEvent::RipEvent(event) => {
                 self.handle_rip_event(event);
             }
@@ -750,80 +748,39 @@ impl App {
     }
 
     fn handle_rip_event(&mut self, event: crate::background::RipEvent) {
-        use crate::background::RipEvent;
-        match event {
-            RipEvent::Started {
-                current,
-                total,
-                track_title,
-                track_length_ms,
-            } => {
-                let errors = self
-                    .cd
-                    .rip
-                    .as_ref()
-                    .map(|r| r.errors.clone())
-                    .unwrap_or_default();
-                self.cd.rip = Some(RipProgressState {
-                    current,
-                    total,
-                    track_title,
-                    track_length_ms,
-                    elapsed_ms: 0,
-                    errors,
-                });
-            }
-            RipEvent::Progress { elapsed_ms } => {
-                if let Some(rip) = self.cd.rip.as_mut() {
-                    rip.elapsed_ms = elapsed_ms;
-                }
-            }
-            RipEvent::TrackDone { track_title, error } => {
-                if let Some(rip) = self.cd.rip.as_mut() {
-                    if let Some(e) = error {
-                        rip.errors.push(format!("{track_title}: {e}"));
-                    }
-                }
-            }
-            RipEvent::Complete {
-                ripped,
-                failed,
-                cancelled,
-                ejected,
-            } => {
-                let errors = self
-                    .cd
-                    .rip
-                    .as_ref()
-                    .map(|r| r.errors.clone())
-                    .unwrap_or_default();
-                self.cd.rip = None;
-                let mut msg = if cancelled {
-                    format!("Rip cancelled: {ripped} ripped, {failed} failed")
-                } else if failed > 0 {
-                    format!("Rip done: {ripped} ripped, {failed} failed")
-                } else {
-                    format!("Rip complete: {ripped} tracks ripped")
-                };
-                if ejected {
-                    msg.push_str(", disc ejected");
-                }
-                let is_error = failed > 0 || cancelled;
-                self.set_toast(msg, is_error);
-                for e in errors {
-                    self.sync.log.push(format!("[rip] {e}"));
-                }
-                // Refresh the library so the newly-ripped tracks become
-                // visible in the sidebar/track list. Re-uses the same
-                // `LoadLibrary` path the initial startup load takes — the
-                // dirlib cache is mtime-keyed so the re-scan only re-parses
-                // the new files (existing entries hit the cache). Skipped
-                // when zero tracks landed so a fully-cancelled or fully-
-                // failed rip doesn't trigger a no-op scan.
-                if ripped > 0 {
-                    self.queue_library_reload();
-                }
-            }
+        let Some(summary) = self.cd.apply_rip_event(event) else {
+            return;
+        };
+        let RipSummary {
+            ripped,
+            failed,
+            cancelled,
+            ejected,
+            errors,
+        } = summary;
+        let mut msg = if cancelled {
+            format!("Rip cancelled: {ripped} ripped, {failed} failed")
+        } else if failed > 0 {
+            format!("Rip done: {ripped} ripped, {failed} failed")
+        } else {
+            format!("Rip complete: {ripped} tracks ripped")
+        };
+        if ejected {
+            msg.push_str(", disc ejected");
+        }
+        let is_error = failed > 0 || cancelled;
+        self.set_toast(msg, is_error);
+        for e in errors {
+            self.sync.log.push(format!("[rip] {e}"));
+        }
+        // Refresh the library so the newly-ripped tracks become visible in
+        // the sidebar/track list. Re-uses the same `LoadLibrary` path the
+        // initial startup load takes — the dirlib cache is mtime-keyed so
+        // the re-scan only re-parses the new files. Skipped when zero
+        // tracks landed so a fully-cancelled or fully-failed rip doesn't
+        // trigger a no-op scan.
+        if ripped > 0 {
+            self.queue_library_reload();
         }
     }
 }

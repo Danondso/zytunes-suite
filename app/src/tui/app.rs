@@ -1,3 +1,5 @@
+#[path = "app/disc.rs"]
+mod disc;
 #[path = "app/events.rs"]
 mod events;
 #[path = "app/import.rs"]
@@ -11,6 +13,7 @@ mod scan_phrase;
 #[path = "tag_manager.rs"]
 pub mod tag_manager;
 
+pub use disc::CdState;
 pub use import::{effective_position, ImportField, ImportOverlay};
 pub use playlists::{
     device_playlist_sync_enabled, AddToPlaylistPicker, GenerationFormState, PendingPlaylistImport,
@@ -1034,60 +1037,6 @@ impl SyncState {
     /// Scroll the log down by `n` lines (toward the bottom).
     pub fn log_scroll_down(&mut self, n: usize) {
         self.log_scroll = self.log_scroll.saturating_sub(n);
-    }
-}
-
-/// CD-import state tracked by the TUI.
-///
-/// Updated from a single [`crate::background::BgEvent::CdStatus`] per detection
-/// round-trip. The periodic poll lives on the App tick (see
-/// `App::maybe_request_cd_detect`) rather than in the background worker so
-/// the worker stays purely command-driven.
-pub struct CdState {
-    /// Last status received from the background worker.
-    pub last_status: Option<crate::background::CdStatusEvent>,
-    /// When the most recent `DetectCd` command was sent. `Default` seeds
-    /// this to `Some(Instant::now())` at startup so the first tick
-    /// doesn't fire libdiscid + a public-MB round-trip before the user
-    /// has done anything — that would delay first-render by 1-3 s on
-    /// slow links. The 5 s throttle in `maybe_request_cd_detect` then
-    /// fires the first real `DetectCd` 5 s after launch.
-    pub last_request: Option<Instant>,
-    /// True while a `DetectCd` is in flight. Cleared when a `CdStatus`
-    /// event arrives. Prevents stacking duplicate commands.
-    pub detect_in_flight: bool,
-    /// Active rip progress. `Some` while a `RipAndImport` is running;
-    /// cleared on `RipEvent::Complete`.
-    pub rip: Option<RipProgressState>,
-}
-
-/// Live state for an in-flight rip. Rendered by the status bar so the
-/// user sees current-track + per-track progress.
-#[derive(Debug, Clone)]
-pub struct RipProgressState {
-    pub current: usize,
-    pub total: usize,
-    pub track_title: String,
-    /// MB-reported track duration in ms. `None` when MB didn't surface a
-    /// length — the status bar falls back to elapsed-only display.
-    pub track_length_ms: Option<u64>,
-    /// Elapsed audio time in the current track in ms, parsed from
-    /// ffmpeg's `out_time_us` progress lines. Resets on each
-    /// `RipEvent::Started`.
-    pub elapsed_ms: u64,
-    /// Track-level errors collected during the rip. Surfaced in the
-    /// completion toast so the user can re-attempt failed tracks.
-    pub errors: Vec<String>,
-}
-
-impl Default for CdState {
-    fn default() -> Self {
-        Self {
-            last_status: None,
-            last_request: Some(Instant::now()),
-            detect_in_flight: false,
-            rip: None,
-        }
     }
 }
 
@@ -6364,6 +6313,9 @@ impl App {
             Some(CdStatusEvent::NoMedia { .. }) => {
                 self.set_toast("Insert a CD to import".into(), true);
             }
+            Some(CdStatusEvent::Reading { .. }) => {
+                self.set_toast("Still looking this disc up on MusicBrainz…".into(), false);
+            }
             Some(CdStatusEvent::UnknownDisc { reason, .. }) => {
                 self.set_toast(format!("Cannot import — {reason}"), true);
             }
@@ -6505,6 +6457,7 @@ impl App {
 
         let count = positions.len();
         let label = overlay.current_release_label();
+        self.cd.begin_rip(&req.release, &positions);
         self.pending_bg_commands
             .push(crate::background::BgCommand::RipAndImport(Box::new(req)));
         self.set_toast(format!("Ripping {count} tracks from {label}…"), false);
@@ -7272,6 +7225,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::disc::RipProgressState;
     use super::*;
     use crate::background::BgEvent;
     use crossterm::event::KeyModifiers;
@@ -12626,7 +12580,7 @@ mod tests {
 
     fn make_identified_status(release_title: &str) -> crate::background::CdStatusEvent {
         use crate::background::CdStatusEvent;
-        use zytunes::cd::discid::DiscToc;
+        use zytunes::cd::discid::{DiscToc, TocTrack};
         use zytunes::cd::drive::CdDrive;
         use zytunes::musicbrainz::{ArtistCredit, Medium, Release, Track as MbTrack};
         CdStatusEvent::Identified {
@@ -12638,8 +12592,17 @@ mod tests {
             toc: DiscToc {
                 first_track: 1,
                 last_track: 2,
-                lead_out_lba: 100,
-                tracks: vec![],
+                lead_out_lba: 22_650,
+                tracks: vec![
+                    TocTrack {
+                        number: 1,
+                        offset_lba: 150,
+                    },
+                    TocTrack {
+                        number: 2,
+                        offset_lba: 9_150,
+                    },
+                ],
             },
             mb_disc_id: "abc".into(),
             primary: Box::new(Release {
@@ -12762,6 +12725,28 @@ mod tests {
         assert!(msg.contains("Ripping"));
         assert!(msg.contains("2 tracks"));
         assert!(msg.contains("Album"));
+    }
+
+    #[test]
+    fn confirming_the_overlay_queues_the_selected_rows_of_the_disc() {
+        use super::disc::RowStatus;
+        let mut app = App::new();
+        app.music_dir_cache = Some(std::path::PathBuf::from("/tmp/test-music"));
+        app.handle_bg_event(BgEvent::CdStatus(make_identified_status("Album")));
+        app.handle_cd_import_key();
+        // Deselect track 2: the cursor starts on track 1, Down moves to 2.
+        app.handle_import_overlay_key(key(crossterm::event::KeyCode::Down));
+        app.handle_import_overlay_key(key(crossterm::event::KeyCode::Char(' ')));
+        app.handle_import_overlay_key(key(crossterm::event::KeyCode::Enter));
+        let rows = &app.cd.disc.as_ref().expect("disc session").rows;
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.title.as_str(), r.status.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [("Song A", RowStatus::Queued), ("Song B", RowStatus::Idle)]
+        );
     }
 
     #[test]
@@ -12899,6 +12884,7 @@ mod tests {
         use crate::background::RipEvent;
         let mut app = App::new();
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Started {
+            position: 1,
             current: 1,
             total: 3,
             track_title: "Come Together".into(),
@@ -12923,6 +12909,7 @@ mod tests {
         // After Started, Progress events update the elapsed field so the
         // status bar can compute "elapsed / total — N%".
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Started {
+            position: 1,
             current: 1,
             total: 1,
             track_title: "T".into(),
@@ -12944,6 +12931,7 @@ mod tests {
         let mut app = App::new();
         app.music_dir_cache = Some(std::path::PathBuf::from("/tmp/zytunes-reload-test"));
         app.cd.rip = Some(RipProgressState {
+            position: 1,
             current: 1,
             total: 1,
             track_title: "X".into(),
@@ -12974,6 +12962,7 @@ mod tests {
         let mut app = App::new();
         app.music_dir_cache = Some(std::path::PathBuf::from("/tmp/zytunes-no-reload"));
         app.cd.rip = Some(RipProgressState {
+            position: 1,
             current: 1,
             total: 3,
             track_title: "X".into(),
@@ -13000,6 +12989,7 @@ mod tests {
         use crate::background::RipEvent;
         let mut app = App::new();
         app.cd.rip = Some(RipProgressState {
+            position: 1,
             current: 3,
             total: 3,
             track_title: "X".into(),
@@ -13025,6 +13015,7 @@ mod tests {
         use crate::background::RipEvent;
         let mut app = App::new();
         app.cd.rip = Some(RipProgressState {
+            position: 1,
             current: 5,
             total: 5,
             track_title: "X".into(),
@@ -14445,6 +14436,7 @@ mod tests {
             .all(|c| !matches!(c, BgCommand::CancelRip)));
         // Active rip — command queued.
         app.cd.rip = Some(RipProgressState {
+            position: 1,
             current: 1,
             total: 3,
             track_title: "X".into(),

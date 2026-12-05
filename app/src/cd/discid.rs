@@ -43,6 +43,28 @@ pub struct DiscToc {
     pub tracks: Vec<TocTrack>,
 }
 
+/// CD frames (sectors) per second of audio.
+const FRAMES_PER_SECOND: u64 = 75;
+
+impl DiscToc {
+    /// Length of track `number` in milliseconds, read off the TOC: from its
+    /// offset to the next track's (or the lead-out for the last one). `None`
+    /// when the track is not on the disc.
+    ///
+    /// On an enhanced CD the last audio track's span includes the gap before
+    /// the data session, so it reads up to ~2.5 minutes long. Fine for a
+    /// progress estimate; not for display where MusicBrainz has a length.
+    pub fn track_length_ms(&self, number: u8) -> Option<u64> {
+        let i = self.tracks.iter().position(|t| t.number == number)?;
+        let start = self.tracks[i].offset_lba;
+        let end = self
+            .tracks
+            .get(i + 1)
+            .map_or(self.lead_out_lba, |t| t.offset_lba);
+        Some(u64::from(end.saturating_sub(start)) * 1000 / FRAMES_PER_SECOND)
+    }
+}
+
 /// Maximum number of CD tracks the disc-ID algorithm reserves slots for.
 ///
 /// The Red Book audio CD spec caps a disc at 99 tracks, matching this. A
@@ -204,5 +226,28 @@ mod tests {
         };
         let id = compute_disc_id(&toc);
         assert_eq!(id.len(), 28);
+    }
+
+    #[test]
+    fn track_length_spans_to_next_offset_and_lead_out() {
+        let toc = DiscToc {
+            first_track: 1,
+            last_track: 2,
+            // Track 1: 150 → 7_650 (100 s); track 2: 7_650 → 12_150 (60 s).
+            lead_out_lba: 12_150,
+            tracks: vec![
+                TocTrack {
+                    number: 1,
+                    offset_lba: 150,
+                },
+                TocTrack {
+                    number: 2,
+                    offset_lba: 7_650,
+                },
+            ],
+        };
+        assert_eq!(toc.track_length_ms(1), Some(100_000));
+        assert_eq!(toc.track_length_ms(2), Some(60_000));
+        assert_eq!(toc.track_length_ms(3), None);
     }
 }
