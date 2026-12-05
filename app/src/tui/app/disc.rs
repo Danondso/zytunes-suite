@@ -16,9 +16,12 @@ use std::time::Instant;
 
 use zytunes::cd::discid::DiscToc;
 use zytunes::cd::drive::CdDrive;
-use zytunes::musicbrainz::Release;
+use zytunes::musicbrainz::{render_artist_credit, Release};
 
-use crate::background::{CdStatusEvent, RipEvent, RipTrackResult};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::{App, BrowseMode};
+use crate::background::{BgCommand, CdStatusEvent, RipEvent, RipTrackResult};
 
 /// CD-import state tracked by the TUI.
 ///
@@ -67,10 +70,6 @@ pub struct RipProgressState {
     pub position: u32,
     pub current: usize,
     pub total: usize,
-    pub track_title: String,
-    /// MB-reported track duration in ms. `None` when MB didn't surface a
-    /// length — the status bar falls back to elapsed-only display.
-    pub track_length_ms: Option<u64>,
     /// Elapsed audio time in the current track in ms, parsed from
     /// ffmpeg's `out_time_us` progress lines. Resets on each
     /// `RipEvent::Started`.
@@ -104,17 +103,25 @@ pub enum DiscPhase {
 
 /// The disc in the drive: identity, lookup phase, and one row per track.
 #[derive(Debug, Clone)]
-// `drive`, `toc`, `seen_at` and `DiscRow::rip_percent` are read by the
-// Disc view, which lands in the next change of this stack.
-#[allow(dead_code)]
 pub struct DiscSession {
     pub mb_disc_id: String,
     pub drive: CdDrive,
-    pub toc: DiscToc,
     pub phase: DiscPhase,
     pub rows: Vec<DiscRow>,
-    /// When this disc was first seen. Anchors the insert animation.
-    pub seen_at: Instant,
+    /// Album and artist of the release the titles came from.
+    pub album: Option<String>,
+    pub artist: Option<String>,
+    /// Row the Disc view's cursor is on.
+    pub cursor: usize,
+    /// The user has opened the Disc view for this disc. Until then the
+    /// footer shows the "CD inserted" alert and `v` jumps straight here.
+    pub visited: bool,
+    /// `App::anim_frame` when the Disc view first showed this disc: the
+    /// insert animation runs from there.
+    pub intro_frame: Option<usize>,
+    /// The import popup has opened by itself once for this disc. After
+    /// that only `i` / Enter opens it.
+    pub import_offered: bool,
     /// True once a rip was started from the import overlay: the rows'
     /// titles are then the release the user picked, and a later poll's
     /// primary match must not overwrite them.
@@ -153,7 +160,6 @@ impl DiscRow {
     /// Rip progress of a `Ripping` row as a whole percent, floored and
     /// capped at 99 so the row never reads 100% while ffmpeg is still
     /// finishing. `None` for any other status or an unknown length.
-    #[allow(dead_code)]
     pub fn rip_percent(&self) -> Option<u8> {
         let RowStatus::Ripping { elapsed_ms } = self.status else {
             return None;
@@ -178,10 +184,14 @@ impl DiscSession {
         Self {
             mb_disc_id,
             drive,
-            toc,
             phase: DiscPhase::Reading,
             rows,
-            seen_at: Instant::now(),
+            album: None,
+            artist: None,
+            cursor: 0,
+            visited: false,
+            intro_frame: None,
+            import_offered: false,
             titles_from_import: false,
         }
     }
@@ -190,6 +200,8 @@ impl DiscSession {
     /// same medium the rip pipeline reads). Rows the release has no track
     /// for keep their current title.
     fn set_titles(&mut self, release: &Release) {
+        self.album = Some(release.title.clone());
+        self.artist = Some(render_artist_credit(&release.artist_credit));
         let Some(medium) = release.media.iter().find(|m| !m.tracks.is_empty()) else {
             return;
         };
@@ -218,7 +230,7 @@ impl CdState {
             self.detect_in_flight = false;
         }
         match &status {
-            CdStatusEvent::NoDrive | CdStatusEvent::NoMedia { .. } => {
+            CdStatusEvent::NoDrive | CdStatusEvent::NoMedia => {
                 // A rip still reporting keeps its rows until it completes;
                 // the poll cannot run mid-rip anyway (same worker thread).
                 if self.rip.is_none() {
@@ -312,16 +324,12 @@ impl CdState {
                 position,
                 current,
                 total,
-                track_title,
-                track_length_ms,
             } => {
                 let errors = self.rip.take().map(|r| r.errors).unwrap_or_default();
                 self.rip = Some(RipProgressState {
                     position,
                     current,
                     total,
-                    track_title,
-                    track_length_ms,
                     elapsed_ms: 0,
                     errors,
                 });
@@ -385,6 +393,125 @@ impl CdState {
     fn set_row_status(&mut self, position: u32, status: RowStatus) {
         if let Some(row) = self.disc.as_mut().and_then(|d| d.row_mut(position)) {
             row.status = status;
+        }
+    }
+}
+
+impl App {
+    /// Apply a `DetectCd` status and keep the Disc view in step with it:
+    /// leave the view when the disc is gone, start a newly inserted disc's
+    /// intro when the user is already looking, and offer the import popup.
+    pub(super) fn on_cd_status(&mut self, status: CdStatusEvent) {
+        self.cd.apply_status(status);
+        if self.browse_mode == BrowseMode::Disc {
+            if self.cd.disc.is_some() {
+                self.on_disc_view_opened();
+            } else {
+                self.set_browse_mode(BrowseMode::Library);
+            }
+        }
+    }
+
+    /// A disc is in that the user has not opened yet: the footer alerts
+    /// and `v` goes straight to it.
+    pub fn disc_alert_active(&self) -> bool {
+        self.browse_mode != BrowseMode::Disc && self.cd.disc.as_ref().is_some_and(|d| !d.visited)
+    }
+
+    /// The Disc view is showing the current disc (on entry, or a disc
+    /// arriving while it is open). Idempotent.
+    pub(super) fn on_disc_view_opened(&mut self) {
+        let frame = self.anim_frame;
+        if let Some(disc) = self.cd.disc.as_mut() {
+            disc.visited = true;
+            disc.intro_frame.get_or_insert(frame);
+        }
+        self.maybe_offer_import();
+    }
+
+    /// Open the import popup by itself, once per disc: only on the Disc
+    /// view, once MusicBrainz has matched the disc, with no rip running
+    /// and nothing else holding the keyboard. Polls re-send the settled
+    /// status, so an offer held back by a modal is retried on the next one.
+    fn maybe_offer_import(&mut self) {
+        let ready = self.browse_mode == BrowseMode::Disc
+            && self.cd.rip.is_none()
+            && !self.modal_open()
+            && self
+                .cd
+                .disc
+                .as_ref()
+                .is_some_and(|d| d.phase == DiscPhase::Identified && !d.import_offered);
+        if !ready {
+            return;
+        }
+        if let Some(disc) = self.cd.disc.as_mut() {
+            disc.import_offered = true;
+        }
+        self.handle_cd_import_key();
+    }
+
+    /// Keys of the Disc view. It replaces the browser, so it claims the
+    /// browser's keys (navigation, Tab, queueing, sorting…) and lets the
+    /// app-wide ones through: quit, help, themes, `v`, `i`, `c`, playback
+    /// of the now-playing track, the log, the sync queue.
+    pub(super) fn handle_disc_view_key(&mut self, key: KeyEvent) -> bool {
+        if self.browse_mode != BrowseMode::Disc {
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.move_disc_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_disc_cursor(1),
+            KeyCode::PageUp => self.move_disc_cursor(-10),
+            KeyCode::PageDown => self.move_disc_cursor(10),
+            KeyCode::Home => self.move_disc_cursor(isize::MIN),
+            KeyCode::End => self.move_disc_cursor(isize::MAX),
+            KeyCode::Enter => self.handle_cd_import_key(),
+            KeyCode::Char('e') => self.eject_disc(),
+            // App-wide keys keep their global meaning.
+            KeyCode::Char(
+                'q' | '?' | 'h' | 'o' | 't' | 'T' | 'W' | 'P' | 'v' | 'i' | 'c' | ' ' | '<' | ','
+                | '>' | '.' | 'n' | 'p' | 'L' | 'M' | 'S' | 'C' | 'X',
+            )
+            | KeyCode::Esc => return false,
+            // Everything else belongs to the browser the view replaces.
+            _ => {}
+        }
+        true
+    }
+
+    fn move_disc_cursor(&mut self, delta: isize) {
+        let Some(disc) = self.cd.disc.as_mut() else {
+            return;
+        };
+        let last = disc.rows.len().saturating_sub(1);
+        disc.cursor = disc.cursor.saturating_add_signed(delta).min(last);
+    }
+
+    /// Eject the disc. Refused while a rip is reading it.
+    fn eject_disc(&mut self) {
+        if self.cd.rip.is_some() {
+            self.set_toast("Cancel the rip (c) before ejecting".into(), true);
+            return;
+        }
+        let Some(disc) = &self.cd.disc else {
+            return;
+        };
+        self.pending_bg_commands.push(BgCommand::EjectCd {
+            drive_path: disc.drive.path.clone(),
+        });
+        self.set_toast("Ejecting disc…".into(), false);
+    }
+
+    /// The worker ran an eject. Poll right away so the view closes as
+    /// soon as the drive reads empty instead of up to 5 s later.
+    pub(super) fn on_cd_ejected(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.cd.last_request = None,
+            Err(e) => self.set_toast(format!("Eject failed: {e}"), true),
         }
     }
 }
@@ -536,10 +663,10 @@ mod tests {
             track_title: "B".into(),
             result: RipTrackResult::Ripped,
         });
-        let seen_at = cd.disc.as_ref().unwrap().seen_at;
+        cd.disc.as_mut().unwrap().visited = true;
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
         assert_eq!(statuses(&cd)[1], RowStatus::Done);
-        assert_eq!(cd.disc.as_ref().unwrap().seen_at, seen_at);
+        assert!(cd.disc.as_ref().unwrap().visited, "same session kept");
     }
 
     #[test]
@@ -590,7 +717,7 @@ mod tests {
         assert!(cd.disc.is_none());
 
         cd.apply_status(reading("d1"));
-        cd.apply_status(CdStatusEvent::NoMedia { drive: drive() });
+        cd.apply_status(CdStatusEvent::NoMedia);
         assert!(cd.disc.is_none());
     }
 
@@ -609,8 +736,6 @@ mod tests {
             position: 1,
             current: 1,
             total: 2,
-            track_title: "A2".into(),
-            track_length_ms: None,
         });
         cd.apply_rip_event(RipEvent::Progress { elapsed_ms: 50_000 });
         assert_eq!(cd.disc.as_ref().unwrap().rows[0].rip_percent(), Some(50));
@@ -624,8 +749,6 @@ mod tests {
             position: 3,
             current: 2,
             total: 2,
-            track_title: "C2".into(),
-            track_length_ms: None,
         });
         cd.apply_rip_event(RipEvent::TrackDone {
             position: 3,
@@ -666,8 +789,6 @@ mod tests {
             position: 1,
             current: 1,
             total: 3,
-            track_title: "A".into(),
-            track_length_ms: None,
         });
         cd.apply_rip_event(RipEvent::TrackDone {
             position: 1,
@@ -678,8 +799,6 @@ mod tests {
             position: 2,
             current: 2,
             total: 3,
-            track_title: "B".into(),
-            track_length_ms: None,
         });
         cd.apply_rip_event(RipEvent::TrackDone {
             position: 2,
@@ -718,5 +837,170 @@ mod tests {
         row.length_ms = Some(60_000);
         row.status = RowStatus::Done;
         assert_eq!(row.rip_percent(), None);
+    }
+
+    // -- App-level: the Disc view's mode, popup, keys --
+
+    fn press(app: &mut App, code: KeyCode) {
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
+        app.handle_key(
+            KeyEvent::new(code, KeyModifiers::empty()),
+            &cmd_tx,
+            &audio_tx,
+        );
+    }
+
+    /// App with an identified three-track disc the user has not opened.
+    fn app_with_disc() -> App {
+        let mut app = App::new();
+        app.on_cd_status(identified("d1", release("r1", &["A", "B", "C"])));
+        app
+    }
+
+    #[test]
+    fn v_jumps_to_an_unopened_disc_then_cycles_through_it() {
+        let mut app = app_with_disc();
+        assert!(app.disc_alert_active());
+        app.toggle_browse_mode();
+        assert_eq!(
+            app.browse_mode,
+            BrowseMode::Disc,
+            "alert's v goes straight there"
+        );
+        assert!(!app.disc_alert_active());
+        app.close_import_overlay();
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            app.toggle_browse_mode();
+            seen.push(app.browse_mode);
+        }
+        assert_eq!(
+            seen,
+            [BrowseMode::Library, BrowseMode::Playlists, BrowseMode::Disc]
+        );
+    }
+
+    #[test]
+    fn the_cycle_skips_disc_with_an_empty_drive() {
+        let mut app = App::new();
+        app.toggle_browse_mode();
+        app.toggle_browse_mode();
+        assert_eq!(app.browse_mode, BrowseMode::Library);
+    }
+
+    #[test]
+    fn the_view_closes_when_the_disc_leaves() {
+        let mut app = app_with_disc();
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        app.on_cd_status(CdStatusEvent::NoMedia);
+        assert_eq!(app.browse_mode, BrowseMode::Library);
+    }
+
+    #[test]
+    fn the_import_popup_opens_by_itself_once_per_disc() {
+        let mut app = app_with_disc();
+        assert!(app.import_overlay.is_none(), "not off the Disc view");
+        app.toggle_browse_mode();
+        assert!(app.import_overlay.is_some(), "opens on entering the view");
+
+        app.close_import_overlay();
+        app.toggle_browse_mode(); // → Library
+        app.toggle_browse_mode(); // → Playlists
+        app.toggle_browse_mode(); // → Disc
+        app.on_cd_status(identified("d1", release("r1", &["A", "B", "C"])));
+        assert!(app.import_overlay.is_none(), "dismissed stays dismissed");
+
+        press(&mut app, KeyCode::Char('i'));
+        assert!(app.import_overlay.is_some(), "i reopens it");
+    }
+
+    #[test]
+    fn a_match_arriving_on_the_open_view_offers_the_popup() {
+        let mut app = App::new();
+        app.on_cd_status(reading("d1"));
+        app.toggle_browse_mode();
+        assert_eq!(app.browse_mode, BrowseMode::Disc);
+        assert!(app.import_overlay.is_none(), "nothing to import yet");
+        app.on_cd_status(identified("d1", release("r1", &["A", "B", "C"])));
+        assert!(app.import_overlay.is_some());
+    }
+
+    #[test]
+    fn no_popup_while_a_rip_runs() {
+        let mut app = app_with_disc();
+        app.cd.apply_rip_event(RipEvent::Started {
+            position: 1,
+            current: 1,
+            total: 1,
+        });
+        app.toggle_browse_mode();
+        assert!(app.import_overlay.is_none());
+    }
+
+    #[test]
+    fn a_new_disc_on_the_open_view_starts_its_intro_and_clears_the_alert() {
+        let mut app = app_with_disc();
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        app.anim_frame = 500;
+        app.on_cd_status(reading("d2"));
+        let disc = app.cd.disc.as_ref().unwrap();
+        assert_eq!(disc.intro_frame, Some(500));
+        assert!(disc.visited);
+    }
+
+    #[test]
+    fn disc_keys_move_the_cursor_and_swallow_browser_keys() {
+        let mut app = app_with_disc();
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(
+            app.cd.disc.as_ref().unwrap().cursor,
+            2,
+            "clamped to the last row"
+        );
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cd.disc.as_ref().unwrap().cursor, 1);
+
+        // `a` would queue the hidden track list's selection: claimed.
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.sync.queue.is_empty());
+        // App-wide keys still work.
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.show_help);
+    }
+
+    #[test]
+    fn eject_is_refused_mid_rip_and_sent_otherwise() {
+        let mut app = app_with_disc();
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        app.cd.apply_rip_event(RipEvent::Started {
+            position: 1,
+            current: 1,
+            total: 1,
+        });
+        press(&mut app, KeyCode::Char('e'));
+        assert!(!app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::EjectCd { .. })));
+
+        app.cd.rip = None;
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::EjectCd { drive_path } if drive_path == &PathBuf::from("/dev/sr0"))));
+
+        app.cd.last_request = Some(Instant::now());
+        app.on_cd_ejected(Ok(()));
+        assert!(app.cd.last_request.is_none(), "polls right away");
     }
 }

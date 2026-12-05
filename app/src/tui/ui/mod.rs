@@ -1,3 +1,4 @@
+mod disc;
 mod metadata;
 mod util;
 
@@ -22,7 +23,6 @@ use crate::app::{
     DeviceStatus, GenerationFormState, NowPlaying, Panel, PlaybackState, SidebarEntry, SidebarMode,
     SortColumn, StemStatus, SyncStatus,
 };
-use crate::background::CdStatusEvent;
 use crate::theme;
 use zytunes::musicbrainz::render_artist_credit;
 
@@ -146,18 +146,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         return;
     }
 
-    // Slice a 1-row CD status bar off the top when there's something CD-related
-    // to report. `NoDrive` (and `None`) collapse the row so the existing layout
-    // is undisturbed on machines without an optical drive.
-    let (cd_bar_area, size) = if show_cd_status_bar(app) {
-        let s = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .split(full);
-        (Some(s[0]), s[1])
-    } else {
-        (None, full)
-    };
+    let size = full;
 
     let m = LayoutMetrics::new(
         size,
@@ -165,10 +154,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         app.has_album_browser(),
         app.should_show_player(size.height),
     );
-
-    if let Some(area) = cd_bar_area {
-        draw_cd_status_bar(f, app, area);
-    }
 
     // Outer horizontal: device left | middle content | keys right
     let outer = Layout::default()
@@ -222,12 +207,16 @@ pub fn draw(f: &mut Frame, app: &App) {
             .split(middle[0])
     };
 
-    draw_sidebar(f, app, browser[0]);
-    if m.album_width > 0 {
-        draw_album_browser(f, app, browser[1]);
-        draw_track_list(f, app, browser[2], m.show_zip_art);
+    if app.browse_mode == BrowseMode::Disc {
+        disc::draw_disc_view(f, app, middle[0]);
     } else {
-        draw_track_list(f, app, browser[1], m.show_zip_art);
+        draw_sidebar(f, app, browser[0]);
+        if m.album_width > 0 {
+            draw_album_browser(f, app, browser[1]);
+            draw_track_list(f, app, browser[2], m.show_zip_art);
+        } else {
+            draw_track_list(f, app, browser[1], m.show_zip_art);
+        }
     }
 
     if m.show_now_playing {
@@ -333,124 +322,6 @@ pub fn draw(f: &mut Frame, app: &App) {
     // transient UI (toasts can still appear over it via subsequent ticks).
     if app.generation_form.is_some() {
         draw_generation_form_overlay(f, app);
-    }
-}
-
-/// Predicate: should the CD status bar render at the top of the screen?
-///
-/// `NoDrive` and `None` both collapse the bar so users without an optical
-/// drive see the unaltered layout. Any other state — disc loaded, disc
-/// identified, lookup failed, OR an active rip — surfaces a one-line bar
-/// so the user always sees CD-related activity.
-pub(crate) fn show_cd_status_bar(app: &App) -> bool {
-    if app.cd.rip.is_some() {
-        return true;
-    }
-    matches!(
-        app.cd.last_status,
-        Some(
-            CdStatusEvent::NoMedia { .. }
-                | CdStatusEvent::Reading { .. }
-                | CdStatusEvent::UnknownDisc { .. }
-                | CdStatusEvent::Identified { .. }
-        )
-    )
-}
-
-/// Render the one-row CD status bar at the top of the screen.
-///
-/// Format per state. Prefix is the literal ASCII `"CD "` (not an emoji)
-/// so the bar renders consistently across terminals without depending on
-/// emoji-font fallbacks:
-/// - `NoMedia` — "CD {drive name} — no disc"
-/// - `UnknownDisc` — "CD {drive name} — Unknown disc: {reason}"
-/// - `Identified` — "CD {drive name} — {artist} — {album}   \[i\] import"
-pub(crate) fn draw_cd_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let theme = app.theme;
-    let style = Style::default().bg(theme.footer_bg).fg(theme.footer_text);
-
-    // Active rip takes precedence over any other CD status.
-    if let Some(rip) = &app.cd.rip {
-        let progress = format_rip_progress(rip.elapsed_ms, rip.track_length_ms);
-        let line = Line::from(vec![
-            Span::styled(
-                "CD ripping ",
-                Style::default()
-                    .fg(theme.accent_secondary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(format!(
-                "{}/{}: {}   {progress}",
-                rip.current, rip.total, rip.track_title
-            )),
-            Span::styled("   [c] cancel", Style::default().fg(theme.dim_text)),
-        ]);
-        f.render_widget(Paragraph::new(line).style(style), area);
-        return;
-    }
-
-    let Some(status) = &app.cd.last_status else {
-        return;
-    };
-
-    let line = match status {
-        // `NoDrive` is filtered out by `show_cd_status_bar`, so this arm
-        // shouldn't run — return early rather than render an empty row.
-        CdStatusEvent::NoDrive => return,
-        CdStatusEvent::NoMedia { drive } => Line::from(vec![
-            Span::styled("CD ", Style::default().fg(theme.accent_secondary)),
-            Span::raw(format!("{} — no disc", drive.name)),
-        ]),
-        CdStatusEvent::Reading { drive, .. } => Line::from(vec![
-            Span::styled("CD ", Style::default().fg(theme.accent_secondary)),
-            Span::raw(format!("{} — looking up disc…", drive.name)),
-        ]),
-        CdStatusEvent::UnknownDisc { drive, reason, .. } => Line::from(vec![
-            Span::styled("CD ", Style::default().fg(theme.accent_secondary)),
-            Span::raw(format!("{} — Unknown disc: {reason}", drive.name)),
-        ]),
-        CdStatusEvent::Identified { drive, primary, .. } => {
-            let artist = render_artist_credit(&primary.artist_credit);
-            Line::from(vec![
-                Span::styled("CD ", Style::default().fg(theme.accent_secondary)),
-                Span::raw(format!("{} — {} — {}", drive.name, artist, primary.title)),
-                Span::raw("   "),
-                Span::styled(
-                    "[i] import",
-                    Style::default()
-                        .fg(theme.header_text)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ])
-        }
-    };
-
-    let para = Paragraph::new(line).style(style);
-    f.render_widget(para, area);
-}
-
-/// Render the elapsed / total progress fragment for the rip status bar.
-///
-/// `M:SS / M:SS — NN%` when both fields are known; `M:SS` alone when MB
-/// didn't surface a track length. Floor-divides on the percent so it
-/// never displays 100% while ffmpeg is still encoding the tail.
-fn format_rip_progress(elapsed_ms: u64, total_ms: Option<u64>) -> String {
-    let format_ms = |ms: u64| {
-        let total_secs = ms / 1000;
-        let mins = total_secs / 60;
-        let secs = total_secs % 60;
-        format!("{mins}:{secs:02}")
-    };
-    match total_ms {
-        Some(total) if total > 0 => {
-            let percent = ((elapsed_ms.saturating_mul(100) / total).min(99)) as u8;
-            format!(
-                "[{} / {} — {percent}%]",
-                format_ms(elapsed_ms),
-                format_ms(total),
-            )
-        }
-        _ => format!("[{}]", format_ms(elapsed_ms)),
     }
 }
 
@@ -563,7 +434,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         }
     };
     let browse_prefix = match app.browse_mode {
-        BrowseMode::Library | BrowseMode::Playlists => "",
+        BrowseMode::Library | BrowseMode::Playlists | BrowseMode::Disc => "",
         BrowseMode::Device => match app.device.family {
             Some(family) => match family {
                 zytunes::device::DeviceFamily::Ipod => "iPod: ",
@@ -606,6 +477,8 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
                 }
             }
             BrowseMode::Playlists => "No playlists yet — press N to create one",
+            // The Disc view draws in place of the sidebar.
+            BrowseMode::Disc => "",
         };
         let p = Paragraph::new(msg).style(t.dim());
         f.render_widget(p, inner);
@@ -1850,7 +1723,7 @@ fn draw_keys_panel(f: &mut Frame, app: &App, area: Rect) {
         ("S-Tab", "Prev panel"),
         ("1/2", "Artists/Albums"),
         ("4", "Sync queue"),
-        ("v", "Lib/Dev/Plist"),
+        ("v", "Lib/Dev/Plist/CD"),
         ("t", "Theme picker"),
         ("T", "Art style"),
         ("W", "Soundbar"),
@@ -1897,6 +1770,15 @@ fn draw_keys_panel(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let (section, keys): (&str, Vec<(&str, &str)>) = match app.active_panel {
+        Panel::Library if app.browse_mode == BrowseMode::Disc => (
+            " Audio CD",
+            vec![
+                ("\u{2191}\u{2193}", "Navigate"),
+                ("Enter/i", "Import (rip)"),
+                ("c", "Cancel rip"),
+                ("e", "Eject"),
+            ],
+        ),
         Panel::Library => (
             if is_device_mode {
                 match app.device.family {
@@ -2704,6 +2586,30 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, footer_left_width: u16) {
             }
         }
         BrowseMode::Playlists => format!(" {} playlists", app.playlists.len()),
+        BrowseMode::Disc => {
+            let n = app.cd.disc.as_ref().map_or(0, |d| d.rows.len());
+            format!(" {n} on disc")
+        }
+    };
+    // Away from the Disc view, a running rip keeps its progress in view
+    // here (the view itself shows it per row).
+    let left = match (&app.cd.rip, app.browse_mode) {
+        (Some(rip), mode) if mode != BrowseMode::Disc => {
+            let pct = app
+                .cd
+                .disc
+                .as_ref()
+                .and_then(|d| {
+                    d.rows
+                        .iter()
+                        .find(|r| u32::from(r.position) == rip.position)
+                })
+                .and_then(|r| r.rip_percent())
+                .map(|p| format!(" {p}%"))
+                .unwrap_or_default();
+            format!("{left} | CD {}/{}{pct}", rip.current, rip.total)
+        }
+        _ => left,
     };
     let batch_prefix = app.stems_batch.as_ref().map(|b| {
         let pct = b.pct.map(|p| format!(" ({p}%)")).unwrap_or_default();
@@ -2714,6 +2620,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, footer_left_width: u16) {
         }
     });
     let right = match app.browse_mode {
+        BrowseMode::Disc => {
+            "↑↓:move | ⏎/i:import | e:eject | c:cancel rip | v:cycle | ?:help".to_string()
+        }
         BrowseMode::Device => "v:cycle | a:queue rm | D:delete | C:clr | ?:help".to_string(),
         BrowseMode::Playlists => {
             "v:cycle | N:new | G:generate | R:regen | e:rename | d:delete | a:sync".to_string()
@@ -2738,12 +2647,33 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, footer_left_width: u16) {
         .split(inner);
 
     f.render_widget(Paragraph::new(left).style(t.footer()), chunks[0]);
+    let mut spans = Vec::new();
+    if app.disc_alert_active() {
+        spans.push(disc_alert_span(app));
+    }
+    spans.push(Span::raw(format!("{right} ")));
     f.render_widget(
-        Paragraph::new(format!("{} ", right))
+        Paragraph::new(Line::from(spans))
             .alignment(Alignment::Right)
             .style(t.footer()),
         chunks[1],
     );
+}
+
+/// The footer's "CD inserted" alert, flashing between the accent and the
+/// footer's own colours about twice a second.
+fn disc_alert_span(app: &App) -> Span<'static> {
+    let t = app.theme();
+    let style = if (app.anim_frame / 10).is_multiple_of(2) {
+        Style::default()
+            .fg(t.accent_secondary)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(t.footer_text)
+            .add_modifier(Modifier::BOLD)
+    };
+    Span::styled("▶ CD inserted — press v ◀ | ", style)
 }
 
 fn draw_confirm_removal(f: &mut Frame, app: &App, count: usize) {
@@ -2861,7 +2791,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  Up/Down     Navigate items",
         "  Enter       Select / expand",
         "  1/2         Artists / Albums (stem strip claims these digits when visible)",
-        "  v           Cycle Library / Device / Playlists",
+        "  v           Cycle Library / Device / Playlists / CD (jumps to a new disc)",
         "  t           Theme picker",
         "  T           Toggle album art style (halfblock/ASCII)",
         "  W           Cycle soundbar (overrides the theme default)",
@@ -2901,6 +2831,12 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  C           Clear removal queue",
         "  U           Dedupe (keep newest copy)",
         "  d           Disconnect (when queue/playlists do not claim it)",
+        "",
+        "  CD view",
+        "  Up/Down     Move between tracks",
+        "  Enter / i   Import: MusicBrainz match, then rip",
+        "  c           Cancel the rip",
+        "  e           Eject the disc",
         "",
         "  Playlists view",
         "  N           New manual playlist",
@@ -4862,40 +4798,6 @@ mod tests {
         assert_eq!(basename_of(Some("/m/A/B/01.mp3")), "01.mp3");
         assert_eq!(basename_of(Some("just.flac")), "just.flac");
         assert_eq!(basename_of(None), "");
-    }
-
-    #[test]
-    fn rip_progress_format_with_known_total() {
-        // 65s of 4-minute track → "1:05 / 4:00 — 27%"
-        let s = format_rip_progress(65_000, Some(240_000));
-        assert_eq!(s, "[1:05 / 4:00 — 27%]");
-    }
-
-    #[test]
-    fn rip_progress_format_without_total_falls_back_to_elapsed_only() {
-        // MB didn't supply a length — render just the elapsed time.
-        let s = format_rip_progress(125_000, None);
-        assert_eq!(s, "[2:05]");
-    }
-
-    #[test]
-    fn rip_progress_format_caps_percent_at_99_until_complete() {
-        // ffmpeg's `out_time_us` can briefly outrun the MB-reported
-        // length on the tail end (rounding + encoder priming). Floor-
-        // capping at 99% avoids a flashed "100%" before the encoder
-        // finalises and the rip actually completes.
-        let s = format_rip_progress(241_000, Some(240_000));
-        assert!(s.contains("99%"), "got {s}");
-        let s = format_rip_progress(240_000, Some(240_000));
-        assert!(s.contains("99%"), "got {s}");
-    }
-
-    #[test]
-    fn rip_progress_format_handles_zero_total() {
-        // Edge case: a malformed MB record could surface length=0.
-        // Should fall through to the elapsed-only branch.
-        let s = format_rip_progress(5_000, Some(0));
-        assert_eq!(s, "[0:05]");
     }
 
     #[test]

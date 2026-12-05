@@ -318,6 +318,11 @@ pub enum BgCommand {
     RipAndImport(Box<RipAndImportRequest>),
     /// Cancel the active rip. No-op if no rip is in flight.
     CancelRip,
+    /// Eject the disc in `drive_path`. Answered with
+    /// [`BgEvent::CdEjected`].
+    EjectCd {
+        drive_path: PathBuf,
+    },
     /// Search MusicBrainz for releases matching `artist` + `album`. Result
     /// is delivered as [`BgEvent::MbSearchResults`]. MB connection params
     /// arrive on the command for the same reason as `DetectCd`.
@@ -617,6 +622,8 @@ pub enum BgEvent {
     },
     /// Outcome of a [`BgCommand::DetectCd`].
     CdStatus(CdStatusEvent),
+    /// Outcome of a [`BgCommand::EjectCd`].
+    CdEjected(Result<(), String>),
     /// Per-track lifecycle event for an active rip. Emitted at start of
     /// each track, on completion (success or failure), and once at the
     /// end with the aggregate totals.
@@ -758,16 +765,13 @@ pub enum BgEvent {
 #[derive(Debug, Clone)]
 pub enum RipEvent {
     /// A track is starting. `current` is 1-indexed within the selected
-    /// set; `total` is the total selected. `track_length_ms` is the MB-
-    /// reported duration if known — used by the TUI to render `N:NN / N:NN`
-    /// + percent against the per-track progress events.
+    /// set; `total` is the total selected. The TUI measures progress
+    /// against the track's TOC length.
     Started {
         /// Disc track number (TOC / MB position) this event is about.
         position: u32,
         current: usize,
         total: usize,
-        track_title: String,
-        track_length_ms: Option<u64>,
     },
     /// Per-track progress update. `elapsed_ms` comes from ffmpeg's
     /// `-progress pipe:1` stream (`out_time_us` ÷ 1000). Roughly every
@@ -809,7 +813,7 @@ pub enum CdStatusEvent {
     /// No optical drive present (libdiscid returned an empty default device).
     NoDrive,
     /// Optical drive present but empty (or unreadable media).
-    NoMedia { drive: CdDrive },
+    NoMedia,
     /// TOC read; the MusicBrainz lookup for it is under way. Sent ahead of
     /// the `Identified` / `UnknownDisc` that settles the same disc, so the
     /// TUI can show the disc (track count, TOC lengths) before the network
@@ -2037,6 +2041,9 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                 BgCommand::CancelRip => {
                     rip_cancel.store(true, Ordering::SeqCst);
                 }
+                BgCommand::EjectCd { drive_path } => {
+                    let _ = event_tx.send(BgEvent::CdEjected(eject_drive(&drive_path)));
+                }
                 BgCommand::ProvisionStemEngine {
                     gen,
                     engine,
@@ -2674,8 +2681,6 @@ fn run_rip_and_import(
             position,
             current: idx + 1,
             total,
-            track_title: mb_track.title.clone(),
-            track_length_ms: mb_track.length.map(u64::from),
         }));
 
         let dest = ripped_track_destination(
@@ -3043,9 +3048,8 @@ fn detect_cd(
             toc
         }
         Err(DriveError::NoMedia) => {
-            drive.media_present = Some(false);
             cache.clear();
-            emit(CdStatusEvent::NoMedia { drive });
+            emit(CdStatusEvent::NoMedia);
             return;
         }
         Err(e) => {
@@ -3719,7 +3723,7 @@ mod tests {
                         CdStatusEvent::Reading { .. } => "reading",
                         CdStatusEvent::Identified { .. } => "identified",
                         CdStatusEvent::UnknownDisc { .. } => "unknown",
-                        CdStatusEvent::NoDrive | CdStatusEvent::NoMedia { .. } => "other",
+                        CdStatusEvent::NoDrive | CdStatusEvent::NoMedia => "other",
                     })
                 },
                 |id| {

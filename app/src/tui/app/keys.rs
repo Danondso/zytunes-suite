@@ -120,6 +120,10 @@ impl App {
             return KeyOutcome::Continue;
         }
 
+        if self.handle_disc_view_key(key) {
+            return KeyOutcome::Continue;
+        }
+
         self.handle_global_key(key, cmd_tx, audio_tx)
     }
 
@@ -606,10 +610,8 @@ impl App {
                 self.toggle_browse_mode();
             }
             KeyCode::Char('i') => {
-                // CD import entry point. The import overlay arrives in
-                // Phase 2; for now, surface the current detection status
-                // so the keybinding is discoverable and the wiring is
-                // exercised end-to-end.
+                // CD import: opens the MusicBrainz popup for an identified
+                // disc, or toasts why it can't.
                 self.handle_cd_import_key();
             }
             // Cancel an active rip. Takes priority over the device-connect

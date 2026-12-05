@@ -130,7 +130,8 @@ impl App {
                 self.device.acquired_items = count;
             }
             BgEvent::PlaylistImported { name, summary } => self.on_playlist_imported(name, summary),
-            BgEvent::CdStatus(status) => self.cd.apply_status(status),
+            BgEvent::CdStatus(status) => self.on_cd_status(status),
+            BgEvent::CdEjected(result) => self.on_cd_ejected(result),
             BgEvent::RipEvent(event) => {
                 self.handle_rip_event(event);
             }
