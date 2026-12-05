@@ -386,7 +386,7 @@ pub fn rip_track(
 
 /// Like [`rip_track`] but consults `is_cancelled` between IO operations and
 /// kills the ffmpeg child if it ever returns `true`. Used by the background
-/// worker for `BgCommand::CancelRip` support.
+/// worker, whose `is_cancelled` reads the rip request's cancel flag.
 ///
 /// `on_progress` receives the elapsed audio time in microseconds, parsed
 /// from ffmpeg's `-progress pipe:1` `out_time_us` lines. The worker turns

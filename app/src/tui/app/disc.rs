@@ -122,9 +122,63 @@ impl App {
             // otherwise it is the usual pause / resume.
             KeyCode::Char(' ') if self.now_playing.is_none() => self.play_disc_track(audio_tx),
             KeyCode::Char('e') => self.eject_disc(),
+            KeyCode::Char('[') => self.cycle_disc_match(false),
+            KeyCode::Char(']') => self.cycle_disc_match(true),
+            KeyCode::Char('R') => self.relookup_disc(),
             _ => return false,
         }
         true
+    }
+
+    /// Show the previous / next MusicBrainz match for the disc. Refused
+    /// while ripping: the rows carry the rip's release until it ends.
+    fn cycle_disc_match(&mut self, forward: bool) {
+        if self.cd.rip.is_some() {
+            self.set_toast("The rip's release stays until it ends".into(), true);
+            return;
+        }
+        let Some(disc) = self.cd.disc.as_mut() else {
+            return;
+        };
+        if !disc.cycle_match(forward) {
+            let why = if disc.matches.is_empty() {
+                "No MusicBrainz match to choose from — R looks it up again"
+            } else {
+                "MusicBrainz has only this match for the disc"
+            };
+            self.set_toast(why.into(), false);
+            return;
+        }
+        let n = disc.matches.len();
+        let idx = disc.match_idx;
+        let label = disc.current_match().map(match_label).unwrap_or_default();
+        self.set_toast(format!("Match {}/{n}: {label}", idx + 1), false);
+    }
+
+    /// Ask MusicBrainz about the disc again now, instead of waiting out a
+    /// failed lookup's retry, or to refresh a match. Refused while a rip
+    /// reads the drive; CD playback stops (the TOC read would seek it).
+    fn relookup_disc(&mut self) {
+        if self.disc_ejected() || self.cd.disc.is_none() {
+            return;
+        }
+        if self.cd.rip.is_some() {
+            self.set_toast(
+                "Wait for the rip to end before looking the disc up again".into(),
+                true,
+            );
+            return;
+        }
+        // Playing would race the TOC read for the drive.
+        self.stop_cd_playback();
+        self.cd.last_request = Some(std::time::Instant::now());
+        self.cd.detect_in_flight = true;
+        self.pending_bg_commands.push(BgCommand::DetectCd {
+            mb_base_url: self.mb_base_url.clone(),
+            mb_user_agent: self.mb_user_agent.clone(),
+            relookup: true,
+        });
+        self.set_toast("Asking MusicBrainz about the disc again…".into(), false);
     }
 
     fn move_disc_cursor(&mut self, delta: isize) {
@@ -252,6 +306,28 @@ impl App {
             Err(e) => self.set_toast(format!("Eject failed: {e}"), true),
         }
     }
+}
+
+/// A match as the view names it: `Artist — Album (GB · 1977 · 0123…)`.
+fn match_label(release: &zytunes::musicbrainz::Release) -> String {
+    let artist = zytunes::musicbrainz::render_artist_credit(&release.artist_credit);
+    match release_details(release) {
+        d if d.is_empty() => format!("{artist} — {}", release.title),
+        d => format!("{artist} — {} ({d})", release.title),
+    }
+}
+
+/// What tells one pressing from another: country, date, barcode.
+pub fn release_details(release: &zytunes::musicbrainz::Release) -> String {
+    [
+        release.country.clone(),
+        release.date.clone(),
+        release.barcode.clone().filter(|b| !b.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 #[cfg(test)]
@@ -432,6 +508,102 @@ mod tests {
         app.cd.last_request = Some(Instant::now());
         app.on_cd_ejected(Ok(()));
         assert!(app.cd.last_request.is_none(), "polls right away");
+    }
+
+    // -- Choosing the match, looking the disc up again --
+
+    #[test]
+    fn brackets_on_the_view_pick_the_match_the_popup_opens_on() {
+        let mut app = App::new();
+        app.on_cd_status(two_matches("d1"));
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(titles(&app.cd), ["X", "Y", "Z"]);
+        press(&mut app, KeyCode::Char('i'));
+        let overlay = app.import_overlay.as_ref().expect("popup");
+        assert_eq!(overlay.current_release().id, "r2");
+    }
+
+    #[test]
+    fn a_match_picked_in_the_popup_stays_on_the_view() {
+        let mut app = App::new();
+        app.on_cd_status(two_matches("d1"));
+        app.toggle_browse_mode();
+        assert!(app.import_overlay.is_some());
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.import_overlay.is_none());
+        assert_eq!(app.cd.disc.as_ref().unwrap().match_idx, 1);
+        assert_eq!(titles(&app.cd), ["X", "Y", "Z"]);
+    }
+
+    #[test]
+    fn the_match_cannot_change_mid_rip() {
+        let mut app = App::new();
+        app.on_cd_status(two_matches("d1"));
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        app.cd.apply_rip_event(RipEvent::Started {
+            position: 1,
+            current: 1,
+            total: 1,
+        });
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.cd.disc.as_ref().unwrap().match_idx, 0);
+    }
+
+    fn relookups(app: &App) -> usize {
+        app.pending_bg_commands
+            .iter()
+            .filter(|c| matches!(c, BgCommand::DetectCd { relookup: true, .. }))
+            .count()
+    }
+
+    #[test]
+    fn r_asks_musicbrainz_again_and_stops_cd_playback_first() {
+        let (mut app, _rx, tx) = on_disc_view();
+        key_with(&mut app, KeyCode::Enter, &tx);
+        assert!(app.playing_cd().is_some());
+        key_with(&mut app, KeyCode::Char('R'), &tx);
+        assert_eq!(relookups(&app), 1);
+        assert!(app.cd.detect_in_flight, "the poll waits for its answer");
+        assert!(app.now_playing.is_none(), "the TOC read needs the drive");
+    }
+
+    #[test]
+    fn r_is_refused_mid_rip() {
+        let (mut app, _rx, tx) = on_disc_view();
+        app.cd.apply_rip_event(RipEvent::Started {
+            position: 1,
+            current: 1,
+            total: 1,
+        });
+        key_with(&mut app, KeyCode::Char('R'), &tx);
+        assert_eq!(relookups(&app), 0);
+    }
+
+    #[test]
+    fn a_dispatched_rip_is_cancellable_before_its_first_track_starts() {
+        let (mut app, _rx, tx) = on_disc_view();
+        app.music_dir_cache = Some(PathBuf::from("/tmp/zytunes-disc-cancel-early"));
+        app.handle_cd_import_key();
+        app.confirm_import();
+        let cancel = app
+            .pending_bg_commands
+            .iter()
+            .find_map(|c| match c {
+                BgCommand::RipAndImport(req) => Some(Arc::clone(&req.cancel)),
+                _ => None,
+            })
+            .expect("rip dispatched");
+        // `c` cancels, not connects, even before the worker's `Started`.
+        key_with(&mut app, KeyCode::Char('c'), &tx);
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::Connect)));
     }
 
     // -- CD playback --

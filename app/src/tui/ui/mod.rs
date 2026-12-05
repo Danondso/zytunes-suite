@@ -1776,6 +1776,8 @@ fn draw_keys_panel(f: &mut Frame, app: &App, area: Rect) {
                 ("\u{2191}\u{2193}", "Navigate"),
                 ("Enter", "Play track"),
                 ("i", "Import (rip)"),
+                ("[ ]", "Other match"),
+                ("R", "Look up again"),
                 ("c", "Cancel rip"),
                 ("e", "Eject"),
             ],
@@ -2622,7 +2624,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, footer_left_width: u16) {
     });
     let right = match app.browse_mode {
         BrowseMode::Disc => {
-            "⏎:play | i:import | e:eject | c:cancel rip | n/p:skip | v:cycle | ?:help".to_string()
+            "⏎:play | i:import | [ ]:match | R:look up | e:eject | c:cancel | ?:help".to_string()
         }
         BrowseMode::Device => "v:cycle | a:queue rm | D:delete | C:clr | ?:help".to_string(),
         BrowseMode::Playlists => {
@@ -2837,6 +2839,8 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  Up/Down     Move between tracks",
         "  Enter       Play the track off the disc (n / p walk the disc)",
         "  i           Import: MusicBrainz match, then rip",
+        "  [ / ]       Show the previous / next MusicBrainz match",
+        "  R           Ask MusicBrainz about the disc again",
         "  c           Cancel the rip",
         "  e           Eject the disc",
         "",

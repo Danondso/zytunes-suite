@@ -302,22 +302,25 @@ pub enum BgCommand {
     DetectCd {
         mb_base_url: Option<String>,
         mb_user_agent: Option<String>,
+        /// Ask MusicBrainz again even when the disc's answer is cached
+        /// (`R` on the CD view).
+        relookup: bool,
     },
     /// Rip the selected tracks from `drive_path` to `dest_dir`, applying
     /// MB metadata via lofty, optionally ejecting on completion. Progress
     /// is reported per-track (not per-byte) — a single track produces one
     /// "started" and one "done" event.
     ///
-    /// Cancellation: the TUI sends [`BgCommand::CancelRip`] which trips
-    /// an `AtomicBool`; the worker checks it between tracks and
-    /// `rip_track_cancellable` checks it while ffmpeg is running.
+    /// Cancellation: the request carries its own cancel flag, which the TUI
+    /// sets directly. A cancel *command* could not work: the worker runs
+    /// the whole rip inside this one command, so a command sent mid-rip
+    /// sat unread until the rip had finished. The worker checks the flag
+    /// between tracks and `rip_track_cancellable` while a track rips.
     ///
     /// Boxed because the payload is ~384 bytes (full MB release with
     /// nested track list); `BgCommand` is otherwise <100 bytes — clippy's
     /// `large_enum_variant` fires otherwise.
     RipAndImport(Box<RipAndImportRequest>),
-    /// Cancel the active rip. No-op if no rip is in flight.
-    CancelRip,
     /// Eject the disc in `drive_path`. Answered with
     /// [`BgEvent::CdEjected`].
     EjectCd {
@@ -511,6 +514,8 @@ pub struct RipAndImportRequest {
     /// track and embeds it as `ACOUSTID_FINGERPRINT`. ~1–15 s extra per
     /// track (capped at 120 s of audio decode).
     pub compute_acoustid_fingerprint: bool,
+    /// Set by the TUI to cancel this rip (see [`BgCommand::RipAndImport`]).
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// A single item to sync (resolved to a file path).
@@ -867,11 +872,6 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
         // reusing it keeps `LoadAlbumArt` hot-path allocations down to the
         // two strings we actually need (artist, album).
         let art_cache = zytunes::art_cache::ArtCache::default_location();
-
-        // Shared cancel flag for `RipAndImport`. Tripped by `CancelRip`,
-        // cleared at the start of each new rip. Lives outside the rip
-        // dispatch arm so it survives across cmd_rx.recv() turns.
-        let rip_cancel = Arc::new(AtomicBool::new(false));
 
         // The settled MusicBrainz answer for the disc in the drive, so the
         // 5 s `DetectCd` poll re-reads only the TOC, not the network.
@@ -2024,7 +2024,11 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                 BgCommand::DetectCd {
                     mb_base_url,
                     mb_user_agent,
+                    relookup,
                 } => {
+                    if relookup {
+                        disc_lookup_cache.clear();
+                    }
                     detect_cd(
                         mb_base_url,
                         mb_user_agent,
@@ -2035,11 +2039,8 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                     );
                 }
                 BgCommand::RipAndImport(req) => {
-                    rip_cancel.store(false, Ordering::SeqCst);
-                    run_rip_and_import(*req, &event_tx, &rip_cancel);
-                }
-                BgCommand::CancelRip => {
-                    rip_cancel.store(true, Ordering::SeqCst);
+                    let cancel = Arc::clone(&req.cancel);
+                    run_rip_and_import(*req, &event_tx, &cancel);
                 }
                 BgCommand::EjectCd { drive_path } => {
                     let _ = event_tx.send(BgEvent::CdEjected(eject_drive(&drive_path)));
@@ -3945,7 +3946,7 @@ mod tests {
         let mut total = 1usize;
         let mut deferred = std::collections::VecDeque::new();
 
-        cmd_tx.send(BgCommand::CancelRip).unwrap();
+        cmd_tx.send(BgCommand::Connect).unwrap();
         cmd_tx.send(BgCommand::CancelSync).unwrap();
         cmd_tx.send(BgCommand::Disconnect).unwrap();
         assert!(drain_sync_commands(
@@ -3955,15 +3956,15 @@ mod tests {
             &mut queue,
             &mut total
         ));
-        cmd_tx.send(BgCommand::CancelRip).unwrap();
+        cmd_tx.send(BgCommand::Connect).unwrap();
         assert!(!cancel_requested(&cmd_rx, &mut deferred));
 
         assert!(matches!(
             deferred.make_contiguous(),
             [
-                BgCommand::CancelRip,
+                BgCommand::Connect,
                 BgCommand::Disconnect,
-                BgCommand::CancelRip
+                BgCommand::Connect
             ]
         ));
     }
