@@ -110,7 +110,7 @@
 # ---------------------------------------------------------------------------
 
 # Overlay preselection: "mp3-cbr-320" (alias "mp3-320") | "mp3-v0" | "mp3-v2"
-# | "flac" | "wav". Unset / unparseable → flac.
+# | "aac" (alias "aac-256") | "alac" (alias "apple-lossless") | "flac" | "wav". Unset / unparseable → flac.
 # default_fidelity = "flac"
 
 # Eject after a successful rip. Overlay `e` can override per import.
