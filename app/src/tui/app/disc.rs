@@ -567,6 +567,7 @@ impl App {
             drive: disc.drive.path.clone(),
             toc: disc.toc.clone(),
             mb_disc_id: disc.mb_disc_id.clone(),
+            positions: disc.rows.iter().map(|row| row.position).collect(),
         }));
         self.record_now_playing_skip();
         self.play_from_playlist(index, playlist, origin, audio_tx);
@@ -1123,8 +1124,8 @@ mod tests {
 
     fn played_track(rx: &mpsc::Receiver<AudioCommand>) -> Option<u8> {
         rx.try_iter().find_map(|c| match c {
-            AudioCommand::PlayCd { track, drive, .. } => {
-                assert_eq!(drive, PathBuf::from("/dev/sr0"));
+            AudioCommand::PlayCd { track, disc } => {
+                assert_eq!(disc.drive, PathBuf::from("/dev/sr0"));
                 Some(track)
             }
             _ => None,

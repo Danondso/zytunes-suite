@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use zytunes::stems::{StemGains, StemSet};
 
 #[path = "audio/cd_source.rs"]
 pub mod cd_source;
-use cd_source::CdSource;
+use cd_source::{CdFault, CdSource};
 
 #[path = "audio/stem_mix.rs"]
 pub mod stem_mix;
@@ -33,16 +34,27 @@ const RODIO_NATIVE: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "m4a", "aac", "aiff", "alac", "opus",
 ];
 
+/// The audio CD a playback session reads, shared between the session
+/// (`PlayOrigin::Cd`) and the audio thread.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CdOrigin {
+    pub drive: PathBuf,
+    pub toc: DiscToc,
+    pub mb_disc_id: String,
+    /// The disc track number of each row of the session's playlist, by
+    /// row index (built with the playlist, so every row has one).
+    pub positions: Vec<u8>,
+}
+
 pub enum AudioCommand {
     Play {
         path: String,
     },
-    /// Play track `track` of the audio CD in `drive` from the start.
-    /// Linux streams it off the drive ([`CdSource`]); macOS plays the
-    /// AIFF file the OS mounts for it.
+    /// Play track `track` of `disc` from the start. Linux streams it off
+    /// the drive ([`CdSource`]); macOS plays the AIFF file the OS mounts
+    /// for it.
     PlayCd {
-        drive: PathBuf,
-        toc: DiscToc,
+        disc: Arc<CdOrigin>,
         track: u8,
     },
     /// Gaplessly replace the playing source at its current position —
@@ -205,36 +217,87 @@ enum NowSource {
     Stems(Box<StemSet>, StemGains),
     /// A track read straight off the disc (Linux).
     Cd {
-        drive: PathBuf,
-        toc: DiscToc,
+        disc: Arc<CdOrigin>,
         track: u8,
     },
 }
 
+/// A CD track opened for playback: what a scrub reopens, the source to
+/// append, and (when streamed off the drive) where it records a read
+/// error.
+type OpenedCd = (NowSource, Box<dyn rodio::Source + Send>, Option<CdFault>);
+
 /// Open CD track `track`, positioned `at` into it. macOS plays the AIFF
 /// file the OS mounts for the track (an ordinary `File` source from
 /// there on); elsewhere the track streams off the drive.
-fn open_cd(
-    drive: &Path,
-    toc: &DiscToc,
-    track: u8,
-    at: Duration,
-) -> Result<(NowSource, Box<dyn rodio::Source + Send>), String> {
+fn open_cd(disc: &Arc<CdOrigin>, track: u8, at: Duration) -> Result<OpenedCd, String> {
     if cfg!(target_os = "macos") {
         let aiff = zytunes::cd::rip::find_macos_cd_aiff(track)
             .ok_or("audio CD not mounted under /Volumes")?;
         let path = aiff.to_string_lossy().into_owned();
         let decoder = build_decoder(&path)?;
-        Ok((NowSource::File(path), Box::new(seek_source(decoder, at))))
+        Ok((
+            NowSource::File(path),
+            Box::new(seek_source(decoder, at)),
+            None,
+        ))
     } else {
-        let source = CdSource::open(drive, toc, track, at)?;
+        let source = CdSource::open(disc, track, at)?;
+        let fault = source.fault();
         let now = NowSource::Cd {
-            drive: drive.to_path_buf(),
-            toc: toc.clone(),
+            disc: Arc::clone(disc),
             track,
         };
-        Ok((now, Box::new(source)))
+        Ok((now, Box::new(source), Some(fault)))
     }
+}
+
+/// Fold the CD commands queued behind `first`. Each CD command reopens
+/// the drive (~0.3 s, up to the spin-up timeout) on this thread, so five
+/// quick `>` presses would run five reopens in turn with Pause and Stop
+/// waiting behind them. The latest `PlayCd` supersedes everything before
+/// it, and the scrubs after it add up into one, run next (via
+/// `deferred`). Folding stops at the first other command, which is kept
+/// in `deferred` after that scrub, so order is preserved.
+fn coalesce_cd(
+    first: AudioCommand,
+    rx: &mpsc::Receiver<AudioCommand>,
+    deferred: &mut VecDeque<AudioCommand>,
+) -> AudioCommand {
+    if !deferred.is_empty() {
+        // Older commands are still waiting: folding newer ones over them
+        // would reorder.
+        return first;
+    }
+    let (mut play, mut scrub) = match first {
+        AudioCommand::Scrub { delta_ms } => (None, delta_ms),
+        play => (Some(play), 0),
+    };
+    let mut stopped_at = None;
+    while let Ok(next) = rx.try_recv() {
+        match next {
+            AudioCommand::PlayCd { .. } => {
+                play = Some(next);
+                scrub = 0;
+            }
+            AudioCommand::Scrub { delta_ms } => scrub += delta_ms,
+            other => {
+                stopped_at = Some(other);
+                break;
+            }
+        }
+    }
+    let cmd = match play {
+        Some(play) => {
+            if scrub != 0 {
+                deferred.push_back(AudioCommand::Scrub { delta_ms: scrub });
+            }
+            play
+        }
+        None => AudioCommand::Scrub { delta_ms: scrub },
+    };
+    deferred.extend(stopped_at);
+    cmd
 }
 
 /// Open and decode `path`, containing the panics rodio/symphonia can
@@ -340,14 +403,35 @@ pub fn spawn(
         let mut play_start = Instant::now();
         let mut paused_elapsed = Duration::ZERO;
         let mut current: Option<NowSource> = None;
+        // Where the CD source being played records a read error.
+        let mut cd_fault: Option<CdFault> = None;
+        // Commands taken off the channel by `coalesce_cd` that did not
+        // fold; they run before anything newer.
+        let mut deferred: VecDeque<AudioCommand> = VecDeque::new();
 
         loop {
-            match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+            let received = match deferred.pop_front() {
+                Some(cmd) => Ok(cmd),
+                None => cmd_rx.recv_timeout(Duration::from_millis(100)),
+            };
+            let received = match received {
+                Ok(cmd @ AudioCommand::PlayCd { .. }) => {
+                    Ok(coalesce_cd(cmd, &cmd_rx, &mut deferred))
+                }
+                Ok(cmd @ AudioCommand::Scrub { .. })
+                    if matches!(current, Some(NowSource::Cd { .. })) =>
+                {
+                    Ok(coalesce_cd(cmd, &cmd_rx, &mut deferred))
+                }
+                other => other,
+            };
+            match received {
                 Ok(AudioCommand::Play { path }) => {
                     // Stop and drop any existing player
                     if let Some(old) = player.take() {
                         old.stop();
                     }
+                    cd_fault = None;
 
                     // Transcode if needed (WMA and other non-symphonia formats)
                     let play_path = match resolve_playback_path(&path) {
@@ -375,7 +459,7 @@ pub fn spawn(
                     current = Some(NowSource::File(play_path));
                     player = Some(new_player);
                 }
-                Ok(AudioCommand::PlayCd { drive, toc, track }) => {
+                Ok(AudioCommand::PlayCd { disc, track }) => {
                     // Stop first: the old source may be another track of
                     // the same disc, and two reads on one drive make it
                     // seek back and forth.
@@ -383,10 +467,12 @@ pub fn spawn(
                         old.stop();
                     }
                     playing = false;
+                    cd_fault = None;
                     // Blocks while the drive spins up (bounded by
                     // `CdSource`'s timeout); commands queue meanwhile.
-                    match open_cd(&drive, &toc, track, Duration::ZERO) {
-                        Ok((now, source)) => {
+                    match open_cd(&disc, track, Duration::ZERO) {
+                        Ok((now, source, fault)) => {
+                            cd_fault = fault;
                             let new_player = Player::connect_new(device_sink.mixer());
                             wave.clear();
                             append_live(&new_player, source, &wave);
@@ -493,6 +579,7 @@ pub fn spawn(
                     if let Some(p) = player.take() {
                         p.stop();
                     }
+                    cd_fault = None;
                     playing = false;
                     paused_elapsed = Duration::ZERO;
                     wave.clear();
@@ -546,7 +633,7 @@ pub fn spawn(
                     // phantom Playing state with no player — the old
                     // silent-swallow here wedged the UI with a forever-
                     // advancing clock and no possible TrackEnded.
-                    if let Some(NowSource::Cd { drive, toc, track }) = &current {
+                    if let Some(NowSource::Cd { disc, track }) = &current {
                         // A disc seek reopens the read at the new spot.
                         // Unlike a file, the old read goes first: two
                         // reads on one drive thrash it. So a failed
@@ -555,8 +642,9 @@ pub fn spawn(
                         if let Some(old) = player.take() {
                             old.stop();
                         }
-                        match CdSource::open(drive, toc, *track, new_pos) {
+                        match CdSource::open(disc, *track, new_pos) {
                             Ok(source) => {
+                                cd_fault = Some(source.fault());
                                 let new_player = Player::connect_new(device_sink.mixer());
                                 if !playing {
                                     new_player.pause();
@@ -609,7 +697,17 @@ pub fn spawn(
                             if p.empty() {
                                 playing = false;
                                 paused_elapsed = Duration::ZERO;
-                                let _ = event_tx.send(AudioEvent::TrackEnded);
+                                // A CD source that ran dry on a read error
+                                // did not reach the end of its track.
+                                let fault = cd_fault
+                                    .take()
+                                    .and_then(|f| f.lock().ok().and_then(|mut m| m.take()));
+                                let _ = event_tx.send(match fault {
+                                    Some(e) => {
+                                        AudioEvent::PlaybackError(format!("CD read failed: {e}"))
+                                    }
+                                    None => AudioEvent::TrackEnded,
+                                });
                             }
                         }
                     }
@@ -630,6 +728,106 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn disc() -> Arc<CdOrigin> {
+        Arc::new(CdOrigin {
+            drive: PathBuf::from("/dev/sr0"),
+            toc: DiscToc {
+                first_track: 1,
+                last_track: 1,
+                lead_out_lba: 1000,
+                tracks: vec![],
+            },
+            mb_disc_id: "d".into(),
+            positions: vec![1],
+        })
+    }
+
+    fn describe(cmd: &AudioCommand) -> String {
+        match cmd {
+            AudioCommand::Scrub { delta_ms } => format!("scrub {delta_ms}"),
+            AudioCommand::PlayCd { track, .. } => format!("cd {track}"),
+            AudioCommand::Pause => "pause".into(),
+            _ => "other".into(),
+        }
+    }
+
+    #[test]
+    fn queued_cd_seeks_add_up_and_stop_at_the_first_other_command() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..4 {
+            tx.send(AudioCommand::Scrub { delta_ms: 5000 }).unwrap();
+        }
+        tx.send(AudioCommand::Pause).unwrap();
+        tx.send(AudioCommand::Scrub { delta_ms: 5000 }).unwrap();
+        let mut deferred = VecDeque::new();
+        let cmd = coalesce_cd(AudioCommand::Scrub { delta_ms: 5000 }, &rx, &mut deferred);
+        assert_eq!(describe(&cmd), "scrub 25000");
+        let kept: Vec<_> = deferred.iter().map(describe).collect();
+        assert_eq!(
+            kept,
+            ["pause"],
+            "the pause waits its turn; the later scrub stays queued"
+        );
+        assert_eq!(describe(&rx.try_recv().unwrap()), "scrub 5000");
+    }
+
+    #[test]
+    fn scrubs_after_a_track_change_follow_it_as_one() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(AudioCommand::Scrub { delta_ms: 5000 }).unwrap();
+        tx.send(AudioCommand::Scrub { delta_ms: 5000 }).unwrap();
+        tx.send(AudioCommand::Pause).unwrap();
+        let mut deferred = VecDeque::new();
+        let cmd = coalesce_cd(
+            AudioCommand::PlayCd {
+                disc: disc(),
+                track: 2,
+            },
+            &rx,
+            &mut deferred,
+        );
+        assert_eq!(describe(&cmd), "cd 2");
+        let kept: Vec<_> = deferred.iter().map(describe).collect();
+        assert_eq!(kept, ["scrub 10000", "pause"]);
+    }
+
+    #[test]
+    fn nothing_folds_over_commands_still_waiting() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(AudioCommand::Scrub { delta_ms: 5000 }).unwrap();
+        let mut deferred = VecDeque::from([AudioCommand::Pause]);
+        let cmd = coalesce_cd(AudioCommand::Scrub { delta_ms: 1000 }, &rx, &mut deferred);
+        assert_eq!(describe(&cmd), "scrub 1000");
+        assert_eq!(deferred.len(), 1);
+    }
+
+    #[test]
+    fn a_later_track_change_supersedes_queued_cd_commands() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(AudioCommand::Scrub { delta_ms: 5000 }).unwrap();
+        tx.send(AudioCommand::PlayCd {
+            disc: disc(),
+            track: 3,
+        })
+        .unwrap();
+        tx.send(AudioCommand::PlayCd {
+            disc: disc(),
+            track: 4,
+        })
+        .unwrap();
+        let mut deferred = VecDeque::new();
+        let cmd = coalesce_cd(
+            AudioCommand::PlayCd {
+                disc: disc(),
+                track: 2,
+            },
+            &rx,
+            &mut deferred,
+        );
+        assert_eq!(describe(&cmd), "cd 4");
+        assert!(deferred.is_empty());
+    }
 
     #[test]
     fn needs_transcode_expanded_formats_are_native() {

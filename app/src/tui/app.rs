@@ -345,13 +345,7 @@ pub enum PlayOrigin {
     Cd(Arc<CdOrigin>),
 }
 
-/// The disc a [`PlayOrigin::Cd`] session reads.
-#[derive(Debug, PartialEq, Eq)]
-pub struct CdOrigin {
-    pub drive: PathBuf,
-    pub toc: zytunes::cd::discid::DiscToc,
-    pub mb_disc_id: String,
-}
+pub use crate::audio::CdOrigin;
 
 /// Where the stem-mode flow currently is. Rendered as one line in the
 /// now-playing panel; `Active` additionally claims keys `1`–`6`.
@@ -4223,19 +4217,24 @@ impl App {
         audio_tx: &mpsc::Sender<AudioCommand>,
     ) {
         let track = playlist[index].clone();
-        let command = match (&origin, &track.location, track.track_number) {
-            (PlayOrigin::Cd(cd), _, Some(n)) => AudioCommand::PlayCd {
-                drive: cd.drive.clone(),
-                toc: cd.toc.clone(),
-                track: u8::try_from(n).unwrap_or(u8::MAX),
+        let command = match (&origin, &track.location) {
+            // `positions` was built with the playlist: one per row.
+            (PlayOrigin::Cd(disc), _) => AudioCommand::PlayCd {
+                disc: Arc::clone(disc),
+                track: disc.positions[index],
             },
-            (PlayOrigin::Files, Some(p), _) => AudioCommand::Play { path: p.clone() },
-            _ => {
+            (PlayOrigin::Files, Some(p)) => AudioCommand::Play { path: p.clone() },
+            (PlayOrigin::Files, None) => {
                 self.set_toast("No file path for this track".into(), true);
                 return;
             }
         };
-        let (lib_track, track_id) = self.resolved_play(&track);
+        // A CD row is not a library track, even when a ripped copy shares
+        // its name, artist and album: no ID, so no plays or skips counted.
+        let (lib_track, track_id) = match origin {
+            PlayOrigin::Cd(_) => (None, None),
+            PlayOrigin::Files => self.resolved_play(&track),
+        };
         let (year, metadata_marquee) = build_now_playing_metadata(lib_track.as_ref());
         self.reset_stems_for_track_change();
         let _ = audio_tx.send(command);
@@ -6656,7 +6655,10 @@ impl App {
     /// MusicBrainz host.
     pub fn maybe_request_cd_detect(&mut self) {
         const POLL_INTERVAL: Duration = Duration::from_secs(5);
-        if self.cd.detect_in_flight {
+        // A TOC read while a CD plays makes the drive seek away from the
+        // audio. The disc cannot change unnoticed meanwhile: pulling it
+        // fails the read, which ends the session and resumes the poll.
+        if self.cd.detect_in_flight || self.playing_cd().is_some() {
             return;
         }
         let due = match self.cd.last_request {
@@ -12806,6 +12808,58 @@ mod tests {
             got,
             [("Song A", RowStatus::Queued), ("Song B", RowStatus::Idle)]
         );
+    }
+
+    /// Regression: a CD row carries the MusicBrainz title, artist and
+    /// album, which the library's name fallback matches once the disc is
+    /// ripped, so CD playback counted plays and skips against the files.
+    #[test]
+    fn playing_a_ripped_disc_counts_nothing_against_the_library() {
+        let mut app = App::new();
+        app.library = Some(Box::new(VecLibrary {
+            tracks: vec![zytunes::library::Track {
+                id: 77,
+                name: "Song A".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                location: Some("/m/Artist/Album/01 - Song A.flac".into()),
+                ..Default::default()
+            }],
+        }));
+        app.handle_bg_event(BgEvent::CdStatus(make_identified_status("Album")));
+        app.toggle_browse_mode(); // → the CD view; its popup opens
+        app.close_import_overlay();
+        let tx = dummy_audio_tx();
+        app.play_disc_track(&tx);
+
+        let np = app.now_playing.as_ref().expect("playing the disc");
+        assert_eq!(np.track_name, "Song A");
+        // The same row through the file path would match the library…
+        let (_, id) = app.resolved_play(&np.playlist[0]);
+        assert_eq!(id, Some(77), "the fallback does match the ripped track");
+        // …but a CD session never takes that path.
+        assert_eq!(np.track_id, None);
+    }
+
+    #[test]
+    fn the_cd_poll_pauses_while_a_cd_plays() {
+        let mut app = App::new();
+        app.handle_bg_event(BgEvent::CdStatus(make_identified_status("Album")));
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        app.play_disc_track(&dummy_audio_tx());
+        app.cd.last_request = None;
+        app.maybe_request_cd_detect();
+        assert!(!app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::DetectCd { .. })));
+        app.stop_cd_playback();
+        app.maybe_request_cd_detect();
+        assert!(app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::DetectCd { .. })));
     }
 
     #[test]
