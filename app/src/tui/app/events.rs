@@ -768,6 +768,7 @@ impl App {
         };
         if ejected {
             msg.push_str(", disc ejected");
+            self.on_rip_ejected();
         }
         let is_error = failed > 0 || cancelled;
         self.set_toast(msg, is_error);

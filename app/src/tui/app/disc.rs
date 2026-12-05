@@ -125,8 +125,16 @@ pub struct DiscSession {
     /// insert animation runs from there.
     pub intro_frame: Option<usize>,
     /// The import popup has opened by itself once for this disc. After
-    /// that only `i` / Enter opens it.
+    /// that only `i` opens it.
     pub import_offered: bool,
+    /// The running rip ejects the disc when it finishes (the import
+    /// overlay's auto-eject choice for that rip).
+    pub eject_after_rip: bool,
+    /// `App::anim_frame` when a finished rip ejected the disc while the
+    /// Disc view was open. The session then outlives the disc so the view
+    /// can show the results (and the disc sliding back out) until the
+    /// user leaves it or a disc goes in.
+    pub ejected_at: Option<usize>,
     /// True once a rip was started from the import overlay: the rows'
     /// titles are then the release the user picked, and a later poll's
     /// primary match must not overwrite them.
@@ -198,6 +206,8 @@ impl DiscSession {
             visited: false,
             intro_frame: None,
             import_offered: false,
+            eject_after_rip: false,
+            ejected_at: None,
             titles_from_import: false,
         }
     }
@@ -237,9 +247,12 @@ impl CdState {
         }
         match &status {
             CdStatusEvent::NoDrive | CdStatusEvent::NoMedia => {
-                // A rip still reporting keeps its rows until it completes;
-                // the poll cannot run mid-rip anyway (same worker thread).
-                if self.rip.is_none() {
+                // A rip still reporting keeps its rows until it completes
+                // (the poll cannot run mid-rip anyway: same worker thread),
+                // and so does a disc a finished rip ejected on the view.
+                let keep = self.rip.is_some()
+                    || self.disc.as_ref().is_some_and(|d| d.ejected_at.is_some());
+                if !keep {
                     self.disc = None;
                 }
             }
@@ -304,16 +317,22 @@ impl CdState {
                 mb_disc_id.to_owned(),
             ));
         }
-        self.disc.as_mut().expect("just ensured")
+        let disc = self.disc.as_mut().expect("just ensured");
+        if disc.ejected_at.take().is_some() {
+            // The ejected disc went back in: play its insert again.
+            disc.intro_frame = None;
+        }
+        disc
     }
 
     /// A rip of `positions` from `release` was dispatched: the rows take
     /// the chosen release's titles, the selected ones queue, and earlier
-    /// results on the others stay.
-    pub fn begin_rip(&mut self, release: &Release, positions: &[u32]) {
+    /// results on the others stay. `auto_eject` is the rip's own choice.
+    pub fn begin_rip(&mut self, release: &Release, positions: &[u32], auto_eject: bool) {
         let Some(disc) = self.disc.as_mut() else {
             return;
         };
+        disc.eject_after_rip = auto_eject;
         disc.set_titles(release);
         disc.titles_from_import = true;
         for row in &mut disc.rows {
@@ -375,6 +394,9 @@ impl CdState {
                 ejected,
             } => {
                 let errors = self.rip.take().map(|r| r.errors).unwrap_or_default();
+                if let Some(disc) = self.disc.as_mut() {
+                    disc.eject_after_rip = false;
+                }
                 // Whatever the rip never reached (cancelled, or a worker
                 // that bailed) goes back to idle rather than reading as
                 // still queued.
@@ -409,7 +431,12 @@ impl App {
     /// intro when the user is already looking, and offer the import popup.
     pub(super) fn on_cd_status(&mut self, status: CdStatusEvent) {
         self.cd.apply_status(status);
-        let disc_id = self.cd.disc.as_ref().map(|d| d.mb_disc_id.as_str());
+        let disc_id = self
+            .cd
+            .disc
+            .as_ref()
+            .filter(|d| d.ejected_at.is_none())
+            .map(|d| d.mb_disc_id.as_str());
         if self
             .playing_cd()
             .is_some_and(|cd| Some(cd.mb_disc_id.as_str()) != disc_id)
@@ -423,6 +450,27 @@ impl App {
                 self.set_browse_mode(BrowseMode::Library);
             }
         }
+    }
+
+    /// A finished rip ejected the disc while the Disc view showed it. Mark
+    /// the session so the view stays up with the results; off the view,
+    /// the next poll simply drops it.
+    pub(super) fn on_rip_ejected(&mut self) {
+        if self.browse_mode != BrowseMode::Disc {
+            return;
+        }
+        let frame = self.anim_frame;
+        if let Some(disc) = self.cd.disc.as_mut() {
+            disc.ejected_at = Some(frame);
+        }
+    }
+
+    /// The Disc view shows a disc a rip has ejected (no disc in the drive).
+    pub fn disc_ejected(&self) -> bool {
+        self.cd
+            .disc
+            .as_ref()
+            .is_some_and(|d| d.ejected_at.is_some())
     }
 
     /// A disc is in that the user has not opened yet: the footer alerts
@@ -449,6 +497,7 @@ impl App {
     fn maybe_offer_import(&mut self) {
         let ready = self.browse_mode == BrowseMode::Disc
             && self.cd.rip.is_none()
+            && !self.disc_ejected()
             && !self.modal_open()
             && self
                 .cd
@@ -502,6 +551,9 @@ impl App {
 
     /// Eject the disc. Refused while a rip is reading it.
     fn eject_disc(&mut self) {
+        if self.disc_ejected() {
+            return;
+        }
         if self.cd.rip.is_some() {
             self.set_toast("Cancel the rip (c) before ejecting".into(), true);
             return;
@@ -521,6 +573,10 @@ impl App {
     /// disc). Refused while a rip is reading the drive. Enter on the
     /// track already loaded resumes or restarts it instead.
     pub(super) fn play_disc_track(&mut self, audio_tx: &mpsc::Sender<AudioCommand>) {
+        if self.disc_ejected() {
+            self.set_toast("The disc was ejected — put it back in to play".into(), true);
+            return;
+        }
         if self.cd.rip.is_some() {
             self.set_toast(
                 "Playback is paused while ripping — c cancels the rip".into(),
@@ -821,7 +877,7 @@ mod tests {
     fn rip_moves_rows_through_queued_ripping_and_done_or_failed() {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
-        cd.begin_rip(&release("r2", &["A2", "B2", "C2"]), &[1, 3]);
+        cd.begin_rip(&release("r2", &["A2", "B2", "C2"]), &[1, 3], false);
         assert_eq!(titles(&cd), ["A2", "B2", "C2"], "chosen release wins");
         assert_eq!(
             statuses(&cd),
@@ -880,7 +936,7 @@ mod tests {
     fn cancel_returns_the_cancelled_and_unreached_tracks_to_idle() {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
-        cd.begin_rip(&release("r1", &["A", "B", "C"]), &[1, 2, 3]);
+        cd.begin_rip(&release("r1", &["A", "B", "C"]), &[1, 2, 3], false);
         cd.apply_rip_event(RipEvent::Started {
             position: 1,
             current: 1,
@@ -1239,5 +1295,93 @@ mod tests {
         let (msg, _, is_error) = app.toast_message.as_ref().unwrap();
         assert!(msg.contains("import the disc"));
         assert!(is_error);
+    }
+
+    // -- Auto-eject after a rip --
+
+    fn complete(app: &mut App, ejected: bool) {
+        app.handle_bg_event(crate::background::BgEvent::RipEvent(RipEvent::Complete {
+            ripped: 3,
+            failed: 0,
+            cancelled: false,
+            ejected,
+        }));
+    }
+
+    #[test]
+    fn the_rip_records_its_own_eject_choice_until_it_completes() {
+        let mut cd = CdState::default();
+        cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
+        cd.begin_rip(&release("r1", &["A", "B", "C"]), &[1], true);
+        assert!(cd.disc.as_ref().unwrap().eject_after_rip);
+        cd.apply_rip_event(RipEvent::Complete {
+            ripped: 1,
+            failed: 0,
+            cancelled: false,
+            ejected: true,
+        });
+        assert!(!cd.disc.as_ref().unwrap().eject_after_rip);
+    }
+
+    #[test]
+    fn a_rip_that_ejects_on_the_view_keeps_its_results_up() {
+        let (mut app, _rx, tx) = on_disc_view();
+        app.anim_frame = 900;
+        complete(&mut app, true);
+        assert_eq!(app.cd.disc.as_ref().unwrap().ejected_at, Some(900));
+
+        // The poll sees the empty drive: the view stays.
+        app.on_cd_status(CdStatusEvent::NoMedia);
+        assert_eq!(app.browse_mode, BrowseMode::Disc);
+        assert!(app.disc_ejected());
+
+        // Nothing to play, nothing to eject, no popup.
+        key_with(&mut app, KeyCode::Enter, &tx);
+        assert!(app.now_playing.is_none());
+        assert!(app.toast_message.as_ref().unwrap().0.contains("ejected"));
+        key_with(&mut app, KeyCode::Char('e'), &tx);
+        assert!(!app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::EjectCd { .. })));
+        assert!(app.import_overlay.is_none());
+
+        // Leaving lets the results go; the cycle no longer offers Disc.
+        app.toggle_browse_mode();
+        assert_eq!(app.browse_mode, BrowseMode::Library);
+        assert!(app.cd.disc.is_none());
+    }
+
+    #[test]
+    fn the_ejected_disc_going_back_in_replays_its_insert() {
+        let (mut app, _rx, _tx) = on_disc_view();
+        complete(&mut app, true);
+        app.on_cd_status(CdStatusEvent::NoMedia);
+        app.anim_frame = 1234;
+        app.on_cd_status(reading("d1"));
+        let disc = app.cd.disc.as_ref().unwrap();
+        assert_eq!(disc.ejected_at, None);
+        assert_eq!(
+            disc.intro_frame,
+            Some(1234),
+            "intro restarts on the open view"
+        );
+    }
+
+    #[test]
+    fn a_rip_that_ejects_off_the_view_just_goes_with_the_disc() {
+        let (mut app, _rx, _tx) = on_disc_view();
+        app.toggle_browse_mode(); // → Library
+        complete(&mut app, true);
+        assert!(!app.disc_ejected());
+        app.on_cd_status(CdStatusEvent::NoMedia);
+        assert!(app.cd.disc.is_none());
+    }
+
+    #[test]
+    fn a_rip_that_leaves_the_disc_in_changes_nothing() {
+        let (mut app, _rx, _tx) = on_disc_view();
+        complete(&mut app, false);
+        assert!(!app.disc_ejected());
     }
 }

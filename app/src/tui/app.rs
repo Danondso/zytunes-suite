@@ -5333,7 +5333,7 @@ impl App {
             BrowseMode::Disc
         } else {
             let device_connected = self.device.status == DeviceStatus::Connected;
-            let disc_present = self.cd.disc.is_some();
+            let disc_present = self.cd.disc.is_some() && !self.disc_ejected();
             match self.browse_mode {
                 BrowseMode::Library if device_connected => BrowseMode::Device,
                 BrowseMode::Library | BrowseMode::Device => BrowseMode::Playlists,
@@ -5346,6 +5346,11 @@ impl App {
 
     /// Switch browse mode, saving and rebuilding the sidebar around it.
     fn set_browse_mode(&mut self, mode: BrowseMode) {
+        // Leaving the results of a rip that ejected its disc lets them go:
+        // there is no disc to come back to.
+        if self.browse_mode == BrowseMode::Disc && mode != BrowseMode::Disc && self.disc_ejected() {
+            self.cd.disc = None;
+        }
         self.save_sidebar_pos();
         self.browse_mode = mode;
         self.refresh_sidebar();
@@ -6516,7 +6521,7 @@ impl App {
         // The rip needs the drive to itself: two reads make it seek back
         // and forth.
         self.stop_cd_playback();
-        self.cd.begin_rip(&req.release, &positions);
+        self.cd.begin_rip(&req.release, &positions, req.auto_eject);
         self.pending_bg_commands
             .push(crate::background::BgCommand::RipAndImport(Box::new(req)));
         self.set_toast(format!("Ripping {count} tracks from {label}…"), false);
