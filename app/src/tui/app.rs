@@ -1,5 +1,7 @@
 #[path = "app/disc.rs"]
 mod disc;
+#[path = "app/disc_state.rs"]
+mod disc_state;
 #[path = "app/events.rs"]
 mod events;
 #[path = "app/import.rs"]
@@ -13,7 +15,7 @@ mod scan_phrase;
 #[path = "tag_manager.rs"]
 pub mod tag_manager;
 
-pub use disc::{CdState, DiscPhase, DiscRow, DiscSession, RowStatus};
+pub use disc_state::{CdState, DiscPhase, DiscRow, DiscSession, RowStatus};
 pub use import::{effective_position, ImportField, ImportOverlay};
 pub use playlists::{
     device_playlist_sync_enabled, AddToPlaylistPicker, GenerationFormState, PendingPlaylistImport,
@@ -7292,7 +7294,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::disc::RipProgressState;
+    use super::disc_state::RipProgressState;
     use super::*;
     use crate::background::BgEvent;
     use crossterm::event::KeyModifiers;
@@ -12795,7 +12797,7 @@ mod tests {
 
     #[test]
     fn confirming_the_overlay_queues_the_selected_rows_of_the_disc() {
-        use super::disc::RowStatus;
+        use super::disc_state::RowStatus;
         let mut app = App::new();
         app.music_dir_cache = Some(std::path::PathBuf::from("/tmp/test-music"));
         app.handle_bg_event(BgEvent::CdStatus(make_identified_status("Album")));

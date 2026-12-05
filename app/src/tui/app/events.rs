@@ -9,7 +9,7 @@
 
 use zytunes::mtp::parse::DeviceEntry;
 
-use super::disc::RipSummary;
+use super::disc_state::RipSummary;
 use super::{App, BrowseMode, DeviceStatus, StemStatus, SyncStatus};
 use crate::audio::AudioCommand;
 use crate::background::{BgCommand, BgEvent, DeviceInfo, StorageInfo};
