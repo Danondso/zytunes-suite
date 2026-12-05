@@ -120,8 +120,15 @@ impl App {
             return KeyOutcome::Continue;
         }
 
-        if self.handle_disc_view_key(key) {
-            return KeyOutcome::Continue;
+        if self.browse_mode == BrowseMode::Disc {
+            // The CD view replaces the browser: its own keys, then the
+            // app-wide ones, never the browser's.
+            if self.handle_disc_view_key(key) {
+                return KeyOutcome::Continue;
+            }
+            return self
+                .handle_app_key(key, cmd_tx, audio_tx)
+                .unwrap_or(KeyOutcome::Continue);
         }
 
         self.handle_global_key(key, cmd_tx, audio_tx)
@@ -521,35 +528,40 @@ impl App {
         cmd_tx: &mpsc::Sender<BgCommand>,
         audio_tx: &mpsc::Sender<AudioCommand>,
     ) -> KeyOutcome {
+        if let Some(outcome) = self.handle_app_key(key, cmd_tx, audio_tx) {
+            return outcome;
+        }
+        self.handle_browser_key(key, cmd_tx, audio_tx);
+        KeyOutcome::Continue
+    }
+
+    /// The app-wide half of the global key map: keys that mean the same
+    /// thing whatever the center panel shows (quit, help, themes, browse
+    /// mode, CD import, device connect, playback, the log, sync, cache).
+    /// `Some` when the key was claimed. Views that replace the browser
+    /// (the CD view) run only this half, so a binding added here works
+    /// there too, and one added to [`Self::handle_browser_key`] can never
+    /// act on a hidden browser.
+    pub(super) fn handle_app_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &mpsc::Sender<BgCommand>,
+        audio_tx: &mpsc::Sender<AudioCommand>,
+    ) -> Option<KeyOutcome> {
         match key.code {
             KeyCode::Char('q') => {
                 self.should_quit = true;
-                return KeyOutcome::Quit;
+                return Some(KeyOutcome::Quit);
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.should_quit = true;
-                return KeyOutcome::Quit;
+                return Some(KeyOutcome::Quit);
             }
             KeyCode::Char('?') => {
                 self.show_help = true;
             }
             KeyCode::Char('h') => {
                 self.show_keys = !self.show_keys;
-            }
-            KeyCode::Tab => {
-                self.cycle_panel();
-            }
-            KeyCode::BackTab => {
-                self.cycle_panel_back();
-            }
-            KeyCode::Char('1') => {
-                self.set_sidebar_mode(SidebarMode::Artists);
-            }
-            KeyCode::Char('2') => {
-                self.set_sidebar_mode(SidebarMode::Albums);
-            }
-            KeyCode::Char('4') if !self.sync.queue.is_empty() => {
-                self.active_panel = Panel::SyncQueue;
             }
             KeyCode::Char('o') => {
                 self.open_stem_panel();
@@ -563,21 +575,6 @@ impl App {
             KeyCode::Char('W') => {
                 let label = self.cycle_soundbar_style();
                 self.set_toast(label.to_string(), false);
-            }
-            KeyCode::Char('I') if self.active_panel == Panel::TrackList => {
-                self.open_track_info();
-            }
-            KeyCode::Char('m')
-                if self.browse_mode == BrowseMode::Library
-                    && matches!(self.active_panel, Panel::Albums | Panel::TrackList)
-                    && self.library.is_some() =>
-            {
-                self.open_tag_manager(cmd_tx);
-            }
-            KeyCode::Char('F')
-                if self.browse_mode == BrowseMode::Library && self.library.is_some() =>
-            {
-                self.start_file_and_enrich(cmd_tx);
             }
             KeyCode::Char('M') => {
                 // On an album sidebar entry (Library browse), M means
@@ -625,6 +622,92 @@ impl App {
                 self.connection_anim_start = Some(self.anim_frame);
                 let _ = cmd_tx.send(BgCommand::Connect);
             }
+            KeyCode::Char('r') if self.device.status == DeviceStatus::Connected => {
+                let _ = cmd_tx.send(BgCommand::LoadDeviceTracks);
+                self.set_toast("Refreshing device tracks...".into(), false);
+            }
+            KeyCode::PageUp => {
+                self.sync.log_scroll_up(10);
+            }
+            KeyCode::PageDown => {
+                self.sync.log_scroll_down(10);
+            }
+            KeyCode::Char(' ') => {
+                self.toggle_playback(audio_tx);
+            }
+            KeyCode::Char('<') | KeyCode::Char(',') if self.now_playing.is_some() => {
+                let _ = audio_tx.send(AudioCommand::Scrub { delta_ms: -5000 });
+            }
+            KeyCode::Char('>') | KeyCode::Char('.') if self.now_playing.is_some() => {
+                let _ = audio_tx.send(AudioCommand::Scrub { delta_ms: 5000 });
+            }
+            KeyCode::Char('n') => {
+                self.next_track(audio_tx);
+            }
+            KeyCode::Char('p') => {
+                self.prev_track(audio_tx);
+            }
+            KeyCode::Char('L') => {
+                self.dump_log_to_file();
+            }
+            KeyCode::Char('S') if !self.sync.queue.is_empty() => {
+                self.active_panel = Panel::SyncQueue;
+                self.execute_sync(cmd_tx);
+            }
+            KeyCode::Char('C') => {
+                self.handle_clear_key();
+            }
+            KeyCode::Char('X') => {
+                self.pending_cache_clear = true;
+            }
+            KeyCode::Esc => {
+                self.handle_escape_key(cmd_tx);
+            }
+
+            _ => return None,
+        }
+        Some(KeyOutcome::Continue)
+    }
+
+    /// The browser half of the global key map: panel navigation, sidebar
+    /// modes, selection, queueing, sorting, search, playlists, tagging.
+    fn handle_browser_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &mpsc::Sender<BgCommand>,
+        audio_tx: &mpsc::Sender<AudioCommand>,
+    ) {
+        match key.code {
+            KeyCode::Tab => {
+                self.cycle_panel();
+            }
+            KeyCode::BackTab => {
+                self.cycle_panel_back();
+            }
+            KeyCode::Char('1') => {
+                self.set_sidebar_mode(SidebarMode::Artists);
+            }
+            KeyCode::Char('2') => {
+                self.set_sidebar_mode(SidebarMode::Albums);
+            }
+            KeyCode::Char('4') if !self.sync.queue.is_empty() => {
+                self.active_panel = Panel::SyncQueue;
+            }
+            KeyCode::Char('I') if self.active_panel == Panel::TrackList => {
+                self.open_track_info();
+            }
+            KeyCode::Char('m')
+                if self.browse_mode == BrowseMode::Library
+                    && matches!(self.active_panel, Panel::Albums | Panel::TrackList)
+                    && self.library.is_some() =>
+            {
+                self.open_tag_manager(cmd_tx);
+            }
+            KeyCode::Char('F')
+                if self.browse_mode == BrowseMode::Library && self.library.is_some() =>
+            {
+                self.start_file_and_enrich(cmd_tx);
+            }
             KeyCode::Char('d') => {
                 self.handle_delete_key(cmd_tx);
             }
@@ -657,42 +740,17 @@ impl App {
             KeyCode::Char('R') if self.browse_mode == BrowseMode::Playlists => {
                 self.open_generation_form_for_regenerate();
             }
-            KeyCode::Char('r') if self.device.status == DeviceStatus::Connected => {
-                let _ = cmd_tx.send(BgCommand::LoadDeviceTracks);
-                self.set_toast("Refreshing device tracks...".into(), false);
-            }
             KeyCode::Up => {
                 self.move_up();
             }
             KeyCode::Down => {
                 self.move_down();
             }
-            KeyCode::PageUp => {
-                self.sync.log_scroll_up(10);
-            }
-            KeyCode::PageDown => {
-                self.sync.log_scroll_down(10);
-            }
             KeyCode::Right => {
                 self.skip_forward();
             }
             KeyCode::Left => {
                 self.skip_back();
-            }
-            KeyCode::Char(' ') => {
-                self.toggle_playback(audio_tx);
-            }
-            KeyCode::Char('<') | KeyCode::Char(',') if self.now_playing.is_some() => {
-                let _ = audio_tx.send(AudioCommand::Scrub { delta_ms: -5000 });
-            }
-            KeyCode::Char('>') | KeyCode::Char('.') if self.now_playing.is_some() => {
-                let _ = audio_tx.send(AudioCommand::Scrub { delta_ms: 5000 });
-            }
-            KeyCode::Char('n') => {
-                self.next_track(audio_tx);
-            }
-            KeyCode::Char('p') => {
-                self.prev_track(audio_tx);
             }
             KeyCode::Enter => {
                 self.handle_enter_key(cmd_tx, audio_tx);
@@ -703,13 +761,6 @@ impl App {
             }
             KeyCode::Char('s') if self.active_panel == Panel::TrackList => {
                 self.cycle_sort();
-            }
-            KeyCode::Char('L') => {
-                self.dump_log_to_file();
-            }
-            KeyCode::Char('S') if !self.sync.queue.is_empty() => {
-                self.active_panel = Panel::SyncQueue;
-                self.execute_sync(cmd_tx);
             }
             KeyCode::Char('a') => {
                 self.handle_add_key();
@@ -729,22 +780,11 @@ impl App {
             KeyCode::Char('D') => {
                 self.handle_delete_key(cmd_tx);
             }
-            KeyCode::Char('C') => {
-                self.handle_clear_key();
-            }
             KeyCode::Char('U') if self.browse_mode == BrowseMode::Device => {
                 self.dedupe_device(cmd_tx);
             }
-            KeyCode::Char('X') => {
-                self.pending_cache_clear = true;
-            }
-            KeyCode::Esc => {
-                self.handle_escape_key(cmd_tx);
-            }
             _ => {}
         }
-
-        KeyOutcome::Continue
     }
 
     /// `1`/`2` — switch the sidebar between Artists and Albums.

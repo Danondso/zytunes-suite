@@ -12913,7 +12913,7 @@ mod tests {
         assert!(app.cd.rip.is_none());
 
         // After Started, Progress events update the elapsed field so the
-        // status bar can compute "elapsed / total — N%".
+        // row can show "N%" against the track's length.
         app.handle_bg_event(BgEvent::RipEvent(RipEvent::Started {
             position: 1,
             current: 1,

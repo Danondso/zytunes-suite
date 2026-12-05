@@ -451,15 +451,11 @@ impl App {
         self.handle_cd_import_key();
     }
 
-    /// Keys of the Disc view. It replaces the browser, so it claims the
-    /// browser's keys (navigation, Tab, queueing, sorting…) and lets the
-    /// app-wide ones through: quit, help, themes, `v`, `i`, `c`, playback
-    /// of the now-playing track, the log, the sync queue.
+    /// The Disc view's own keys. The view replaces the browser, so the
+    /// dispatcher sends anything this does not claim to the app-wide key
+    /// map only ([`App::handle_app_key`]), never to the browser's.
     pub(super) fn handle_disc_view_key(&mut self, key: KeyEvent) -> bool {
-        if self.browse_mode != BrowseMode::Disc {
-            return false;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if self.browse_mode != BrowseMode::Disc || key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
         match key.code {
@@ -471,14 +467,7 @@ impl App {
             KeyCode::End => self.move_disc_cursor(isize::MAX),
             KeyCode::Enter => self.handle_cd_import_key(),
             KeyCode::Char('e') => self.eject_disc(),
-            // App-wide keys keep their global meaning.
-            KeyCode::Char(
-                'q' | '?' | 'h' | 'o' | 't' | 'T' | 'W' | 'P' | 'v' | 'i' | 'c' | ' ' | '<' | ','
-                | '>' | '.' | 'n' | 'p' | 'L' | 'M' | 'S' | 'C' | 'X',
-            )
-            | KeyCode::Esc => return false,
-            // Everything else belongs to the browser the view replaces.
-            _ => {}
+            _ => return false,
         }
         true
     }
@@ -968,9 +957,15 @@ mod tests {
         press(&mut app, KeyCode::Up);
         assert_eq!(app.cd.disc.as_ref().unwrap().cursor, 1);
 
-        // `a` would queue the hidden track list's selection: claimed.
+        // Browser keys never reach the hidden browser: `a` would queue
+        // its selection, `2` switch its sidebar, Tab move its focus.
+        let panel = app.active_panel;
         press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Tab);
         assert!(app.sync.queue.is_empty());
+        assert_eq!(app.sidebar_mode, super::super::SidebarMode::Artists);
+        assert_eq!(app.active_panel, panel);
         // App-wide keys still work.
         press(&mut app, KeyCode::Char('?'));
         assert!(app.show_help);
