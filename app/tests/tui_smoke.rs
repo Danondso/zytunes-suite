@@ -185,6 +185,7 @@ fn identified_disc() -> zytunes::background::CdStatusEvent {
                 position: Some(1),
                 format: Some("CD".into()),
                 track_count: Some(3),
+                discs: vec![],
                 tracks: titles
                     .iter()
                     .enumerate()
@@ -360,7 +361,7 @@ fn disc_view_lookup_failed() {
     }
     h.step();
     let frame = h.render();
-    assert!(frame.contains("R TO ASK AGAIN"));
+    assert!(frame.contains("R ASKS AGAIN · / SEARCHES"));
     assert!(frame.contains("timed out reading response"));
     insta::assert_snapshot!("disc_view_lookup_failed", frame);
     h.key(KeyCode::Char('R'));

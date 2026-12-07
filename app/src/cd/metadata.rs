@@ -485,9 +485,19 @@ pub(crate) fn probe_by_content(path: &Path) -> Result<lofty::file::TaggedFile, S
 ///
 /// `Artist` is the album artist (so a single-album folder doesn't fan out
 /// per-track-artist on compilation discs).
+///
+/// On a release with more than one medium, the file name leads with the
+/// disc number of `medium` (the medium the track is on):
+/// `{D-TT - Title}.{ext}`, Picard's multi-disc naming. Every disc of a set
+/// files into the one album folder, so without it each disc's track 1
+/// was `01 - …` and two tracks with the same title on different discs
+/// were one file name. Media are counted the way the disc-total tag counts
+/// them (`release.media.len()`). With no `medium`, or one without a
+/// position, the name has no disc number rather than a made-up one.
 pub fn ripped_track_destination(
     dest_dir: &Path,
     release: &Release,
+    medium: Option<&Medium>,
     track: &MbTrack,
     track_position: u32,
     extension: &str,
@@ -495,7 +505,12 @@ pub fn ripped_track_destination(
     let artist = sanitise_filename_component(&canonical_album_artist(&release.artist_credit));
     let album = sanitise_filename_component(&release.title);
     let title = sanitise_filename_component(&track.title);
-    let filename = format!("{track_position:02} - {title}.{extension}");
+    let disc = medium
+        .and_then(|m| m.position)
+        .filter(|_| release.media.len() > 1)
+        .map(|d| format!("{d}-"))
+        .unwrap_or_default();
+    let filename = format!("{disc}{track_position:02} - {title}.{extension}");
     dest_dir.join(artist).join(album).join(filename)
 }
 
@@ -523,6 +538,7 @@ mod tests {
                 position: Some(1),
                 format: Some("CD".into()),
                 track_count: Some(1),
+                discs: vec![],
                 tracks: vec![],
             }],
             release_group: None,
@@ -553,6 +569,7 @@ mod tests {
         let dest = ripped_track_destination(
             Path::new("/m"),
             &release("X", "A", None),
+            None,
             &mb_track("T", 5),
             5,
             "flac",
@@ -561,10 +578,41 @@ mod tests {
     }
 
     #[test]
+    fn dest_path_leads_with_the_disc_number_on_a_multi_disc_release() {
+        let single = release("X", "A", None);
+        let mut set = release("X", "A", None);
+        set.media = vec![medium_with(1, "CD"), medium_with(2, "CD")];
+        let mut unnumbered = set.clone();
+        unnumbered.media[1].position = None;
+        // (release, which of its media the track is on, file name)
+        let cases = [
+            (&single, Some(0), "05 - T.flac"),
+            (&set, Some(0), "1-05 - T.flac"),
+            (&set, Some(1), "2-05 - T.flac"),
+            // No disc to name: the plain name rather than a made-up number.
+            (&set, None, "05 - T.flac"),
+            (&unnumbered, Some(1), "05 - T.flac"),
+        ];
+        for (rel, medium, want) in cases {
+            let medium = medium.map(|i| &rel.media[i]);
+            let dest = ripped_track_destination(
+                Path::new("/m"),
+                rel,
+                medium,
+                &mb_track("T", 5),
+                5,
+                "flac",
+            );
+            assert_eq!(dest, Path::new("/m/A/X").join(want), "{medium:?}");
+        }
+    }
+
+    #[test]
     fn dest_path_pads_track_number_to_two_digits() {
         let dest = ripped_track_destination(
             Path::new("/m"),
             &release("X", "A", None),
+            None,
             &mb_track("T", 1),
             1,
             "mp3",
@@ -587,7 +635,8 @@ mod tests {
                 artist: None,
             },
         ];
-        let dest = ripped_track_destination(Path::new("/m"), &rel, &mb_track("Track", 1), 1, "mp3");
+        let dest =
+            ripped_track_destination(Path::new("/m"), &rel, None, &mb_track("Track", 1), 1, "mp3");
         assert_eq!(dest, Path::new("/m/2Pac/All Eyez On Me/01 - Track.mp3"));
     }
 
@@ -598,6 +647,7 @@ mod tests {
         let dest = ripped_track_destination(
             &dir,
             &release("Dirt", "Alice In Chains", None),
+            None,
             &mb_track("Them Bones", 1),
             1,
             "flac",
@@ -664,6 +714,7 @@ mod tests {
             position: Some(position),
             format: Some(format.into()),
             track_count: Some(1),
+            discs: vec![],
             tracks: vec![],
         }
     }

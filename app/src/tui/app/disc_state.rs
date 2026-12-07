@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use zytunes::cd::discid::DiscToc;
 use zytunes::cd::drive::CdDrive;
-use zytunes::musicbrainz::{render_artist_credit, Release};
+use zytunes::musicbrainz::{render_artist_credit, Medium, Release, Track as MbTrack};
 
 use crate::background::{CdStatusEvent, RipEvent, RipTrackResult};
 
@@ -103,6 +103,81 @@ pub enum DiscPhase {
     Unknown { reason: String },
 }
 
+/// A MusicBrainz release matched to the disc in the drive, and which of
+/// its media is that disc. The CD view, the import popup and the rip all
+/// read the disc's tracks through it, so they agree on the disc of a set.
+#[derive(Debug, Clone)]
+pub struct DiscMatch {
+    pub release: Release,
+    /// Index into `release.media` of the medium that is the disc in the
+    /// drive. Always a medium with tracks when the release has one.
+    pub medium: usize,
+}
+
+impl DiscMatch {
+    /// Match `release` to the disc `disc_id` with `toc_tracks` tracks,
+    /// on the medium [`Release::medium_for_disc`] picks.
+    pub fn new(release: Release, disc_id: &str, toc_tracks: usize) -> Self {
+        let medium = release.medium_for_disc(disc_id, toc_tracks).unwrap_or(0);
+        Self { release, medium }
+    }
+
+    /// The medium that is the disc in the drive.
+    pub fn medium(&self) -> Option<&Medium> {
+        self.release.media.get(self.medium)
+    }
+
+    /// That medium's tracks (empty when the release lists none).
+    pub fn tracks(&self) -> &[MbTrack] {
+        self.medium().map_or(&[], |m| m.tracks.as_slice())
+    }
+
+    /// Indexes of the media a CD can be: the ones with tracks.
+    fn audio_media(&self) -> Vec<usize> {
+        self.release
+            .media
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.tracks.is_empty())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// `(n, of)`: the disc is the `n`th of `of` media with tracks. `None`
+    /// for a single-disc release, where there is nothing to say.
+    pub fn disc_of(&self) -> Option<(usize, usize)> {
+        let audio = self.audio_media();
+        let n = audio.iter().position(|&i| i == self.medium)?;
+        (audio.len() > 1).then_some((n + 1, audio.len()))
+    }
+
+    /// Take the next (`forward`) or previous medium with tracks as the
+    /// disc in the drive, wrapping. `false` when there is no other.
+    pub fn cycle_medium(&mut self, forward: bool) -> bool {
+        let audio = self.audio_media();
+        if audio.len() < 2 {
+            return false;
+        }
+        let n = audio.len();
+        let at = audio.iter().position(|&i| i == self.medium).unwrap_or(0);
+        self.medium = audio[if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        }];
+        true
+    }
+
+    /// `Artist — Album`, with `(disc 2/3)` on a set.
+    pub fn label(&self) -> String {
+        let artist = render_artist_credit(&self.release.artist_credit);
+        match self.disc_of() {
+            Some((n, of)) => format!("{artist} — {} (disc {n}/{of})", self.release.title),
+            None => format!("{artist} — {}", self.release.title),
+        }
+    }
+}
+
 /// The disc in the drive: identity, lookup phase, and one row per track.
 #[derive(Debug, Clone)]
 pub struct DiscSession {
@@ -138,12 +213,15 @@ pub struct DiscSession {
     /// titles are then the release the user picked, and a later poll's
     /// primary match must not overwrite them.
     titles_from_import: bool,
-    /// Every release MusicBrainz matched the disc to, best first (empty
-    /// until identified).
-    pub matches: Vec<Release>,
+    /// Every release matched to the disc: the disc lookup's, best first,
+    /// then any picked from a search (`/` on the view). Empty until either.
+    pub matches: Vec<DiscMatch>,
     /// The match the view shows and the import popup opens on; `[` / `]`
-    /// on the view change it. Always `< matches.len()` once identified.
+    /// on the view change it. Always `< matches.len()` when there are any.
     pub match_idx: usize,
+    /// Releases picked from a search, kept across polls: a re-sent lookup
+    /// answer rebuilds `matches` and adds these back after its own.
+    searched: Vec<Release>,
 }
 
 /// One track of the disc in the drive.
@@ -216,26 +294,125 @@ impl DiscSession {
             titles_from_import: false,
             matches: Vec::new(),
             match_idx: 0,
+            searched: Vec::new(),
         }
     }
 
-    /// Take row titles from `release` (its first medium with tracks, the
-    /// same medium the rip pipeline reads). Rows the release has no track
-    /// for keep their current title.
-    fn set_titles(&mut self, release: &Release) {
-        self.album = Some(release.title.clone());
-        self.artist = Some(render_artist_credit(&release.artist_credit));
-        let Some(medium) = release.media.iter().find(|m| !m.tracks.is_empty()) else {
-            return;
+    /// Match `release` to this disc.
+    fn match_release(&self, release: Release) -> DiscMatch {
+        DiscMatch::new(release, &self.mb_disc_id, self.toc.tracks.len())
+    }
+
+    /// Replace the matches with the disc lookup's answer (`lookup`, best
+    /// first) plus the searched releases it lacks. The release shown and
+    /// the disc of a set the user picked for each release survive.
+    fn set_lookup_matches(&mut self, lookup: Vec<Release>) {
+        let shown = self.current_match().map(|m| m.release.id.clone());
+        let old = std::mem::take(&mut self.matches);
+        let searched: Vec<Release> = self
+            .searched
+            .iter()
+            .filter(|s| !lookup.iter().any(|r| r.id == s.id))
+            .cloned()
+            .collect();
+        self.matches = lookup
+            .into_iter()
+            .chain(searched)
+            .map(|release| {
+                let mut m = self.match_release(release);
+                if let Some(prev) = old.iter().find(|o| o.release.id == m.release.id) {
+                    if m.release.media.get(prev.medium).is_some() {
+                        m.medium = prev.medium;
+                    }
+                }
+                m
+            })
+            .collect();
+        self.match_idx = shown
+            .and_then(|id| self.matches.iter().position(|m| m.release.id == id))
+            .unwrap_or(0);
+    }
+
+    /// A release picked from a search becomes the match shown, on the
+    /// disc of it that this disc is. One the matches already hold is just
+    /// chosen.
+    pub fn add_searched(&mut self, release: Release) {
+        let idx = match self.matches.iter().position(|m| m.release.id == release.id) {
+            Some(idx) => idx,
+            None => {
+                self.searched.push(release.clone());
+                self.matches.push(self.match_release(release));
+                self.matches.len() - 1
+            }
         };
+        self.match_idx = idx;
+        self.retitle();
+    }
+
+    /// Take row titles from `chosen` (the medium that is this disc, the
+    /// same one the rip reads). Rows it has no track for keep their
+    /// current title.
+    fn set_titles(&mut self, chosen: &DiscMatch) {
+        self.album = Some(chosen.release.title.clone());
+        self.artist = Some(render_artist_credit(&chosen.release.artist_credit));
         for row in &mut self.rows {
-            if let Some(t) = medium
-                .tracks
+            if let Some(t) = chosen
+                .tracks()
                 .iter()
                 .find(|t| t.position == Some(u32::from(row.position)))
             {
                 row.title = t.title.clone();
             }
+        }
+    }
+
+    /// Retitle the rows to the match shown: an explicit choice outranks
+    /// the titles of an earlier import.
+    fn retitle(&mut self) {
+        if let Some(chosen) = self.current_match().cloned() {
+            self.set_titles(&chosen);
+        }
+        self.titles_from_import = false;
+    }
+
+    /// Show the next (`forward`) or previous disc of the shown match's
+    /// set. `false` when it has only one disc.
+    pub fn cycle_medium(&mut self, forward: bool) -> bool {
+        let Some(m) = self.matches.get_mut(self.match_idx) else {
+            return false;
+        };
+        if !m.cycle_medium(forward) {
+            return false;
+        }
+        self.retitle();
+        true
+    }
+
+    /// Take the import popup's choices: the match it showed, and the disc
+    /// of each set it was on.
+    pub fn adopt_choices(&mut self, chosen: &[DiscMatch], idx: usize) {
+        let mut changed = false;
+        for c in chosen {
+            if let Some(m) = self
+                .matches
+                .iter_mut()
+                .find(|m| m.release.id == c.release.id && m.medium != c.medium)
+            {
+                m.medium = c.medium;
+                changed = true;
+            }
+        }
+        let idx = chosen.get(idx).and_then(|c| {
+            self.matches
+                .iter()
+                .position(|m| m.release.id == c.release.id)
+        });
+        if let Some(idx) = idx.filter(|&i| i != self.match_idx) {
+            self.match_idx = idx;
+            changed = true;
+        }
+        if changed {
+            self.retitle();
         }
     }
 
@@ -263,13 +440,20 @@ impl DiscSession {
             return;
         }
         self.match_idx = idx;
-        let chosen = self.matches[idx].clone();
-        self.set_titles(&chosen);
-        self.titles_from_import = false;
+        self.retitle();
     }
 
-    /// The match shown, when the disc is identified.
-    pub fn current_match(&self) -> Option<&Release> {
+    /// The phase the view shows: a disc the lookup did not know is
+    /// identified once a search found its release.
+    pub fn shown_phase(&self) -> &DiscPhase {
+        match self.phase {
+            DiscPhase::Unknown { .. } if !self.matches.is_empty() => &DiscPhase::Identified,
+            ref phase => phase,
+        }
+    }
+
+    /// The match shown, when there is one.
+    pub fn current_match(&self) -> Option<&DiscMatch> {
         self.matches.get(self.match_idx)
     }
 
@@ -315,10 +499,11 @@ impl CdState {
             } => {
                 let disc = self.session_for(drive, toc, mb_disc_id);
                 disc.phase = DiscPhase::Identified;
-                disc.matches = std::iter::once((**primary).clone())
-                    .chain(alternates.iter().cloned())
-                    .collect();
-                disc.match_idx = disc.match_idx.min(disc.matches.len() - 1);
+                disc.set_lookup_matches(
+                    std::iter::once((**primary).clone())
+                        .chain(alternates.iter().cloned())
+                        .collect(),
+                );
                 if !disc.titles_from_import {
                     let chosen = disc.matches[disc.match_idx].clone();
                     disc.set_titles(&chosen);
@@ -383,7 +568,7 @@ impl CdState {
     /// results on the others stay. `auto_eject` is the rip's own choice.
     pub fn begin_rip(
         &mut self,
-        release: &Release,
+        release: &DiscMatch,
         positions: &[u32],
         auto_eject: bool,
         cancel: Arc<AtomicBool>,
@@ -548,6 +733,7 @@ pub(crate) mod fixtures {
                 position: Some(1),
                 format: Some("CD".into()),
                 track_count: Some(titles.len() as u32),
+                discs: vec![],
                 tracks: titles
                     .iter()
                     .enumerate()
@@ -571,6 +757,27 @@ pub(crate) mod fixtures {
             label_info: vec![],
             genres: vec![],
         }
+    }
+
+    /// A two-disc set: disc 1 is `one`, disc 2 is `two`; `ids` are the disc
+    /// IDs MusicBrainz lists under each.
+    pub(crate) fn two_disc_release(
+        id: &str,
+        one: &[&str],
+        two: &[&str],
+        ids: [&[&str]; 2],
+    ) -> Release {
+        let mut r = release(id, one);
+        let mut disc2 = release(id, two).media.remove(0);
+        disc2.position = Some(2);
+        for (medium, ids) in [&mut r.media[0], &mut disc2].into_iter().zip(ids) {
+            medium.discs = ids
+                .iter()
+                .map(|d| zytunes::musicbrainz::MbDisc { id: (*d).into() })
+                .collect();
+        }
+        r.media.push(disc2);
+        r
     }
 
     pub(crate) fn reading(id: &str) -> CdStatusEvent {
@@ -635,7 +842,7 @@ mod tests {
         let disc = cd.disc.as_mut().unwrap();
         assert_eq!(disc.matches.len(), 2);
         assert!(disc.cycle_match(true));
-        assert_eq!(disc.current_match().unwrap().id, "r2");
+        assert_eq!(disc.current_match().unwrap().release.id, "r2");
         assert_eq!(titles(&cd), ["X", "Y", "Z"]);
 
         // The poll re-sends the same answer: the choice stays.
@@ -648,6 +855,98 @@ mod tests {
         assert!(disc.cycle_match(false));
         assert!(disc.cycle_match(false));
         assert_eq!(disc.match_idx, 1);
+    }
+
+    #[test]
+    fn the_disc_in_the_drive_takes_its_own_discs_titles() {
+        // The disc lookup answers with the whole set; the disc ID says
+        // which disc of it is in the drive.
+        let set = two_disc_release(
+            "set",
+            &["A", "B", "C"],
+            &["X", "Y", "Z"],
+            [&["d1"], &["d2"]],
+        );
+        let mut cd = CdState::default();
+        cd.apply_status(identified("d2", set.clone()));
+        assert_eq!(titles(&cd), ["X", "Y", "Z"]);
+        assert_eq!(cd.disc.as_ref().unwrap().current_match().unwrap().medium, 1);
+
+        let mut cd = CdState::default();
+        cd.apply_status(identified("d1", set));
+        assert_eq!(titles(&cd), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn the_disc_of_the_set_can_be_switched_and_the_poll_keeps_it() {
+        // No disc IDs and equal track counts: nothing tells the discs
+        // apart, so it opens on disc 1 and the user switches.
+        let set = two_disc_release("set", &["A", "B", "C"], &["X", "Y", "Z"], [&[], &[]]);
+        let mut cd = CdState::default();
+        cd.apply_status(identified("d2", set.clone()));
+        assert_eq!(titles(&cd), ["A", "B", "C"]);
+
+        assert!(cd.disc.as_mut().unwrap().cycle_medium(true));
+        assert_eq!(titles(&cd), ["X", "Y", "Z"]);
+        cd.apply_status(identified("d2", set));
+        assert_eq!(
+            titles(&cd),
+            ["X", "Y", "Z"],
+            "a re-sent poll keeps the disc"
+        );
+
+        assert!(cd.disc.as_mut().unwrap().cycle_medium(true), "wraps");
+        assert_eq!(titles(&cd), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn a_single_disc_release_has_no_other_disc() {
+        let mut cd = CdState::default();
+        cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
+        assert!(!cd.disc.as_mut().unwrap().cycle_medium(true));
+    }
+
+    #[test]
+    fn a_searched_release_becomes_the_match_and_outlives_the_poll() {
+        let mut cd = CdState::default();
+        cd.apply_status(CdStatusEvent::UnknownDisc {
+            drive: drive(),
+            toc: toc(),
+            mb_disc_id: "d2".into(),
+            reason: "disc ID not in MusicBrainz".into(),
+        });
+        // Found by search: disc 2's ID is listed, so it opens on disc 2.
+        let set = two_disc_release("set", &["A", "B", "C"], &["X", "Y", "Z"], [&[], &["d2"]]);
+        assert!(matches!(
+            cd.disc.as_ref().unwrap().shown_phase(),
+            DiscPhase::Unknown { .. }
+        ));
+        cd.disc.as_mut().unwrap().add_searched(set.clone());
+        let disc = cd.disc.as_ref().unwrap();
+        assert_eq!(
+            disc.shown_phase(),
+            &DiscPhase::Identified,
+            "found by search"
+        );
+        assert_eq!(disc.current_match().unwrap().release.id, "set");
+        assert_eq!(titles(&cd), ["X", "Y", "Z"]);
+
+        // A later lookup that does find the disc adds its matches without
+        // dropping the searched one or the choice.
+        cd.apply_status(identified("d2", release("r1", &["P", "Q", "R"])));
+        let disc = cd.disc.as_ref().unwrap();
+        let ids: Vec<_> = disc.matches.iter().map(|m| m.release.id.as_str()).collect();
+        assert_eq!(ids, ["r1", "set"]);
+        assert_eq!(disc.current_match().unwrap().release.id, "set");
+        assert_eq!(titles(&cd), ["X", "Y", "Z"]);
+
+        // Searching up a release the lookup already has just picks it.
+        cd.disc
+            .as_mut()
+            .unwrap()
+            .add_searched(release("r1", &["P", "Q", "R"]));
+        assert_eq!(cd.disc.as_ref().unwrap().matches.len(), 2);
+        assert_eq!(titles(&cd), ["P", "Q", "R"]);
     }
 
     #[test]
@@ -666,7 +965,7 @@ mod tests {
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
         let disc = cd.disc.as_ref().unwrap();
         assert_eq!(disc.match_idx, 0);
-        assert_eq!(disc.current_match().unwrap().id, "r1");
+        assert_eq!(disc.current_match().unwrap().release.id, "r1");
     }
 
     #[test]
@@ -783,7 +1082,7 @@ mod tests {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
         cd.begin_rip(
-            &release("r2", &["A2", "B2", "C2"]),
+            &DiscMatch::new(release("r2", &["A2", "B2", "C2"]), "d1", 3),
             &[1, 3],
             false,
             Default::default(),
@@ -847,7 +1146,7 @@ mod tests {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
         cd.begin_rip(
-            &release("r1", &["A", "B", "C"]),
+            &DiscMatch::new(release("r1", &["A", "B", "C"]), "d1", 3),
             &[1, 2, 3],
             false,
             Default::default(),
@@ -911,7 +1210,7 @@ mod tests {
         let mut cd = CdState::default();
         cd.apply_status(identified("d1", release("r1", &["A", "B", "C"])));
         cd.begin_rip(
-            &release("r1", &["A", "B", "C"]),
+            &DiscMatch::new(release("r1", &["A", "B", "C"]), "d1", 3),
             &[1],
             true,
             Default::default(),

@@ -43,6 +43,13 @@ impl FocusRow {
 /// in-flight request.
 static REQUEST_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// A request token no other MB request has: the CD view's release search
+/// shares the worker's MB commands with this overlay, and the two tell
+/// their responses apart by token.
+pub fn fresh_request_token() -> u64 {
+    REQUEST_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Where the overlay is in its workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagManagerPhase {
@@ -226,7 +233,7 @@ impl TagManagerOverlay {
     /// so a re-opened overlay starts ahead of every previous overlay's
     /// in-flight request.
     pub fn next_request_token(&mut self) -> u64 {
-        self.pending_request_token = REQUEST_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        self.pending_request_token = fresh_request_token();
         self.pending_request_token
     }
 

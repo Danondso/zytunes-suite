@@ -395,11 +395,13 @@ impl MusicBrainzClient {
         // belt-and-suspenders style.
         let artist = artist.trim();
         let album = album.trim();
-        let query = format!(
-            "release:\"{}\" AND artist:\"{}\"",
-            lucene_escape(album),
-            lucene_escape(artist),
-        );
+        // A blank field is left out: an empty phrase matches nothing.
+        let query = [("release", album), ("artist", artist)]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(field, v)| format!("{field}:\"{}\"", lucene_escape(v)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
         format!(
             "{}/release/?query={}&limit={}&fmt=json",
             self.base_url,
@@ -412,14 +414,20 @@ impl MusicBrainzClient {
     ///
     /// Includes the same `inc` set as `lookup_disc` so callers get track
     /// listings, artist credits, release groups, per-recording ISRCs, and
-    /// label info in one round trip.
+    /// label info in one round trip, plus `discids`: a release found by
+    /// search names the disc IDs on each medium, so the CD view can tell
+    /// which disc of a set is in the drive ([`Release::medium_for_disc`]).
     pub fn lookup_release_full(&self, mbid: &str) -> Result<Release, MbError> {
-        let url = format!(
-            "{}/release/{}?inc=recordings+artist-credits+release-groups+isrcs+labels+genres&fmt=json",
+        self.get_json(&self.lookup_release_url(mbid))
+    }
+
+    /// The URL [`Self::lookup_release_full`] requests.
+    pub fn lookup_release_url(&self, mbid: &str) -> String {
+        format!(
+            "{}/release/{}?inc=recordings+artist-credits+release-groups+isrcs+labels+genres+discids&fmt=json",
             self.base_url,
             url_encode(mbid),
-        );
-        self.get_json(&url)
+        )
     }
 
     /// Look up a recording by MBID, including the releases it appears on
@@ -680,8 +688,50 @@ pub struct Medium {
     pub format: Option<String>,
     #[serde(default, rename = "track-count")]
     pub track_count: Option<u32>,
+    /// Disc IDs MusicBrainz has for this medium. A `/discid` lookup always
+    /// lists them; a release lookup does with `inc=discids`.
+    #[serde(default)]
+    pub discs: Vec<MbDisc>,
     #[serde(default)]
     pub tracks: Vec<Track>,
+}
+
+/// One disc ID attached to a [`Medium`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MbDisc {
+    pub id: String,
+}
+
+impl Release {
+    /// Index into `media` of the medium that is the CD in the drive.
+    ///
+    /// A disc lookup answers with the whole release, every disc of a set
+    /// included, so taking the first medium put disc 1's tracks on disc 2.
+    /// In order of trust:
+    ///
+    /// 1. the medium MusicBrainz lists `disc_id` under;
+    /// 2. the only medium with `toc_tracks` tracks (a release found by
+    ///    search, where the disc's ID was never submitted);
+    /// 3. the first medium with tracks.
+    ///
+    /// A medium without a track listing (a DVD in a CD+DVD set) is never
+    /// picked. `None` when no medium has tracks.
+    pub fn medium_for_disc(&self, disc_id: &str, toc_tracks: usize) -> Option<usize> {
+        let audio = || {
+            self.media
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.tracks.is_empty())
+        };
+        if let Some((i, _)) = audio().find(|(_, m)| m.discs.iter().any(|d| d.id == disc_id)) {
+            return Some(i);
+        }
+        let mut same_count = audio().filter(|(_, m)| m.tracks.len() == toc_tracks);
+        if let (Some((i, _)), None) = (same_count.next(), same_count.next()) {
+            return Some(i);
+        }
+        audio().next().map(|(i, _)| i)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1522,6 +1572,39 @@ mod tests {
     }
 
     #[test]
+    fn search_releases_url_leaves_out_a_blank_field() {
+        // An empty phrase (`artist:""`) matches nothing, so a search by
+        // album title alone (a disc whose artist the user doesn't know)
+        // found nothing at all.
+        let c = MusicBrainzClient::new(Some("ua".into())).with_base_url("http://mb");
+        let query = |artist: &str, album: &str| {
+            let url = c.search_releases_url(artist, album, 5);
+            let q = url
+                .split("query=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            q.replace("%3A", ":")
+                .replace("%22", "\"")
+                .replace("%20", " ")
+                .replace('+', " ")
+        };
+        for (artist, album, want) in [
+            (
+                "311",
+                "Grassroots",
+                "release:\"Grassroots\" AND artist:\"311\"",
+            ),
+            ("", "Grassroots", "release:\"Grassroots\""),
+            ("311", "  ", "artist:\"311\""),
+        ] {
+            assert_eq!(query(artist, album), want, "{artist:?} / {album:?}");
+        }
+    }
+
+    #[test]
     fn various_artists_fallback_skips_blank_album_and_existing_va() {
         assert!(should_retry_various_artists(
             "Jim Sturgess feat. T.V. Carpio",
@@ -1732,5 +1815,142 @@ mod tests {
         let s = format!("{err}");
         assert!(s.contains("musicbrainz_user_agent"));
         assert!(s.contains("config"));
+    }
+
+    /// A two-disc set as `/discid` answers it: every medium, each with its
+    /// tracks and the disc IDs MusicBrainz has for it.
+    #[test]
+    fn disc_lookup_keeps_each_mediums_disc_ids() {
+        let body = r#"{
+            "id": "disc-two",
+            "releases": [{
+                "id": "rel-set",
+                "title": "Set",
+                "media": [
+                    {"position": 1, "format": "CD", "track-count": 1,
+                     "discs": [{"id": "disc-one", "sectors": 1000}],
+                     "tracks": [{"id": "a", "number": "1", "position": 1, "title": "One"}]},
+                    {"position": 2, "format": "CD", "track-count": 1,
+                     "discs": [{"id": "disc-two-alt"}, {"id": "disc-two"}],
+                     "tracks": [{"id": "b", "number": "1", "position": 1, "title": "Two"}]}
+                ]
+            }]
+        }"#;
+        let parsed: DiscLookupResponse = parse_json(body).unwrap();
+        let media = &parsed.releases[0].media;
+        let ids: Vec<Vec<&str>> = media
+            .iter()
+            .map(|m| m.discs.iter().map(|d| d.id.as_str()).collect())
+            .collect();
+        assert_eq!(ids, [vec!["disc-one"], vec!["disc-two-alt", "disc-two"]]);
+    }
+
+    #[test]
+    fn full_release_lookup_asks_for_disc_ids() {
+        // A release found by search has to name its discs too, or the disc
+        // in the drive can only be told apart by its track count.
+        let client = MusicBrainzClient::new(None).with_base_url("http://mb.test/ws/2");
+        let url = client.lookup_release_url("rel-1");
+        assert!(
+            url.starts_with("http://mb.test/ws/2/release/rel-1?"),
+            "{url}"
+        );
+        let inc = url
+            .split("inc=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .unwrap_or_default();
+        assert!(inc.split('+').any(|i| i == "discids"), "{url}");
+    }
+
+    fn medium(position: u32, tracks: u32, disc_ids: &[&str]) -> Medium {
+        Medium {
+            position: Some(position),
+            format: Some("CD".into()),
+            track_count: Some(tracks),
+            discs: disc_ids
+                .iter()
+                .map(|id| MbDisc { id: (*id).into() })
+                .collect(),
+            tracks: (1..=tracks)
+                .map(|i| Track {
+                    id: format!("m{position}t{i}"),
+                    number: i.to_string(),
+                    position: Some(i),
+                    title: format!("{position}-{i}"),
+                    length: None,
+                    recording: None,
+                    artist_credit: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    fn release_of(media: Vec<Medium>) -> Release {
+        let mut r: Release = parse_json(r#"{"id": "r", "title": "T"}"#).unwrap();
+        r.media = media;
+        r
+    }
+
+    #[test]
+    fn medium_for_disc_picks_the_disc_in_the_drive() {
+        /// (name, the release's media, disc ID in the drive, TOC track
+        /// count, the medium expected).
+        struct Case(
+            &'static str,
+            Vec<Medium>,
+            &'static str,
+            usize,
+            Option<usize>,
+        );
+        let cases = vec![
+            Case(
+                "disc ID listed under disc 2",
+                vec![medium(1, 10, &["d1"]), medium(2, 10, &["d2"])],
+                "d2",
+                10,
+                Some(1),
+            ),
+            Case(
+                "disc ID wins over a track count that fits disc 1 better",
+                vec![medium(1, 12, &["d1"]), medium(2, 9, &["d2"])],
+                "d2",
+                12,
+                Some(1),
+            ),
+            Case(
+                "unknown disc ID: the only disc with the TOC's track count",
+                vec![medium(1, 10, &[]), medium(2, 12, &[])],
+                "zz",
+                12,
+                Some(1),
+            ),
+            Case(
+                "unknown disc ID, counts tie: the first disc with tracks",
+                vec![medium(1, 10, &[]), medium(2, 10, &[])],
+                "zz",
+                10,
+                Some(0),
+            ),
+            Case(
+                "a medium without tracks is never the disc",
+                vec![
+                    {
+                        let mut dvd = medium(1, 0, &["d1"]);
+                        dvd.track_count = Some(5);
+                        dvd
+                    },
+                    medium(2, 5, &[]),
+                ],
+                "d1",
+                5,
+                Some(1),
+            ),
+            Case("no media at all", vec![], "d1", 5, None),
+        ];
+        for Case(name, media, disc_id, tracks, want) in cases {
+            let got = release_of(media).medium_for_disc(disc_id, tracks);
+            assert_eq!(got, want, "{name}");
+        }
     }
 }

@@ -1,5 +1,7 @@
 #[path = "app/disc.rs"]
 mod disc;
+#[path = "app/disc_search.rs"]
+mod disc_search;
 #[path = "app/disc_state.rs"]
 mod disc_state;
 #[path = "app/events.rs"]
@@ -16,6 +18,7 @@ mod scan_phrase;
 pub mod tag_manager;
 
 pub use disc::release_details;
+pub use disc_search::{hit_label, DiscSearch, DiscSearchPhase};
 pub use disc_state::{CdState, DiscPhase, DiscRow, DiscSession, RowStatus};
 pub use import::{effective_position, ImportField, ImportOverlay};
 pub use playlists::{
@@ -1516,6 +1519,8 @@ pub struct App {
     /// `None` otherwise. All key events route into the overlay's own
     /// dispatcher when this is set.
     pub import_overlay: Option<ImportOverlay>,
+    /// The CD view's MusicBrainz search (`/`), while open.
+    pub disc_search: Option<DiscSearch>,
     /// Default fidelity for new import overlays. Pulled from config at
     /// startup; the overlay's `Left`/`Right` keys mutate the active
     /// overlay copy only.
@@ -1727,6 +1732,7 @@ impl App {
             mb_user_agent: None,    // overwritten below from config
             acoustid_app_key: None, // overwritten below from config
             import_overlay: None,
+            disc_search: None,
             default_rip_fidelity: zytunes::cd::rip::RipFidelity::Flac,
             auto_eject_default: true,
             acoustid_fingerprint: true,
@@ -3148,6 +3154,10 @@ impl App {
         token: u64,
         result: Result<Vec<zytunes::musicbrainz::ReleaseSearchHit>, String>,
     ) {
+        if self.disc_search_owns(token) {
+            self.on_disc_search_results(result);
+            return;
+        }
         // Capture this before grabbing `&mut overlay` so the hint message
         // can reference it without re-borrowing self.
         let on_mirror = self
@@ -3200,6 +3210,10 @@ impl App {
         token: u64,
         result: Result<Box<zytunes::musicbrainz::Release>, String>,
     ) {
+        if self.disc_search_owns(token) {
+            self.on_disc_search_release(result);
+            return;
+        }
         let music_root = self.music_root();
         let Some(overlay) = self.tag_manager.as_mut() else {
             return;
@@ -6370,6 +6384,22 @@ impl App {
     /// those states can't open an overlay.
     pub fn handle_cd_import_key(&mut self) {
         use crate::background::CdStatusEvent;
+        // The disc's matches, from the lookup or a search (`/` on the CD
+        // view), open the popup on the match and disc of a set it shows.
+        if let Some(disc) = self.cd.disc.as_ref().filter(|d| d.ejected_at.is_none()) {
+            if let Some(mut overlay) = ImportOverlay::new(
+                disc.drive.clone(),
+                disc.toc.clone(),
+                disc.mb_disc_id.clone(),
+                disc.matches.clone(),
+                self.default_rip_fidelity,
+                self.auto_eject_default,
+            ) {
+                overlay.select_release(disc.match_idx);
+                self.import_overlay = Some(overlay);
+                return;
+            }
+        }
         match &self.cd.last_status {
             None | Some(CdStatusEvent::NoDrive) => {
                 self.set_toast("No optical drive detected".into(), true);
@@ -6377,38 +6407,15 @@ impl App {
             Some(CdStatusEvent::NoMedia) => {
                 self.set_toast("Insert a CD to import".into(), true);
             }
-            Some(CdStatusEvent::Reading { .. }) => {
+            Some(CdStatusEvent::Reading { .. } | CdStatusEvent::Identified { .. }) => {
                 self.set_toast("Still looking this disc up on MusicBrainz…".into(), false);
             }
             Some(CdStatusEvent::UnknownDisc { reason, .. }) => {
-                self.set_toast(format!("Cannot import — {reason}"), true);
-            }
-            Some(CdStatusEvent::Identified {
-                drive,
-                toc,
-                mb_disc_id,
-                primary,
-                alternates,
-            }) => {
-                let mut overlay = ImportOverlay::new(
-                    drive.clone(),
-                    toc.clone(),
-                    mb_disc_id.clone(),
-                    (**primary).clone(),
-                    alternates.clone(),
-                    self.default_rip_fidelity,
-                    self.auto_eject_default,
+                let first = reason.lines().next().unwrap_or_default();
+                self.set_toast(
+                    format!("Cannot import — {first}. / on the CD view searches MusicBrainz"),
+                    true,
                 );
-                // Open on the match the CD view shows (`[` / `]` there).
-                if let Some(disc) = self
-                    .cd
-                    .disc
-                    .as_ref()
-                    .filter(|d| &d.mb_disc_id == mb_disc_id)
-                {
-                    overlay.select_release(disc.match_idx);
-                }
-                self.import_overlay = Some(overlay);
             }
         }
     }
@@ -6421,7 +6428,8 @@ impl App {
         }
     }
 
-    /// Carry the overlay's release choice back to the CD view's session.
+    /// Carry the overlay's release choice, and the disc of each set it
+    /// was on, back to the CD view's session.
     fn keep_overlay_match(&mut self, overlay: &ImportOverlay) {
         if let Some(disc) = self
             .cd
@@ -6429,7 +6437,7 @@ impl App {
             .as_mut()
             .filter(|d| d.mb_disc_id == overlay.mb_disc_id)
         {
-            disc.choose_match(overlay.release_idx);
+            disc.adopt_choices(overlay.matches(), overlay.release_idx);
         }
     }
 
@@ -6469,14 +6477,14 @@ impl App {
         // confirmed (`overwrite_armed`), hold the dispatch and surface a
         // footer prompt — the second Enter dispatches and overwrites.
         let release = overlay.current_release();
-        let active_medium = release.media.iter().find(|m| !m.tracks.is_empty());
-        let mb_tracks: std::collections::BTreeMap<u32, &zytunes::musicbrainz::Track> =
-            active_medium
-                .map(|m| m.tracks.iter())
-                .into_iter()
-                .flatten()
-                .filter_map(|t| t.position.map(|p| (p, t)))
-                .collect();
+        // The disc of the set being ripped: its number is in the file
+        // names the rip writes, so the check looks for those.
+        let medium = overlay.current_match().medium();
+        let mb_tracks: std::collections::BTreeMap<u32, &zytunes::musicbrainz::Track> = overlay
+            .current_tracks()
+            .iter()
+            .filter_map(|t| t.position.map(|p| (p, t)))
+            .collect();
         let extension = overlay.current_fidelity().extension();
         // Build a set of existing file stems in the destination album
         // directory once, then match each planned track's stem against
@@ -6489,7 +6497,9 @@ impl App {
             .first()
             .and_then(|p| mb_tracks.get(p))
             .map(|t| {
-                zytunes::cd::metadata::ripped_track_destination(&dest_dir, release, t, 0, extension)
+                zytunes::cd::metadata::ripped_track_destination(
+                    &dest_dir, release, medium, t, 0, extension,
+                )
             })
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .and_then(|album_dir| std::fs::read_dir(&album_dir).ok())
@@ -6510,7 +6520,7 @@ impl App {
             .filter_map(|p| mb_tracks.get(p).map(|t| (*p, *t)))
             .filter(|(p, t)| {
                 let dest = zytunes::cd::metadata::ripped_track_destination(
-                    &dest_dir, release, t, *p, extension,
+                    &dest_dir, release, medium, t, *p, extension,
                 );
                 let stem_matches = dest
                     .file_stem()
@@ -6538,6 +6548,7 @@ impl App {
             drive: overlay.drive.clone(),
             toc: overlay.toc.clone(),
             release: overlay.current_release().clone(),
+            medium: overlay.current_match().medium,
             track_positions: positions.clone(),
             fidelity: overlay.current_fidelity(),
             dest_dir,
@@ -6548,13 +6559,14 @@ impl App {
 
         let count = positions.len();
         let label = overlay.current_release_label();
+        let chosen = overlay.current_match().clone();
         // The rip needs the drive to itself: two reads make it seek back
         // and forth.
         self.stop_cd_playback();
         // Closed first: the rip's own titles are the last word on the rows.
         self.close_import_overlay();
         self.cd
-            .begin_rip(&req.release, &positions, req.auto_eject, cancel);
+            .begin_rip(&chosen, &positions, req.auto_eject, cancel);
         self.pending_bg_commands
             .push(crate::background::BgCommand::RipAndImport(Box::new(req)));
         self.set_toast(format!("Ripping {count} tracks from {label}…"), false);
@@ -6676,6 +6688,12 @@ impl App {
             }
             KeyCode::Char('e') => {
                 overlay.auto_eject = !overlay.auto_eject;
+                true
+            }
+            KeyCode::Char(c @ ('d' | 'D')) => {
+                if !overlay.cycle_medium(c == 'd') {
+                    self.set_toast("This release has only the one disc".into(), false);
+                }
                 true
             }
             // Swallow other keys so background panel keys (e.g. `q` already
@@ -12718,6 +12736,7 @@ mod tests {
                     position: Some(1),
                     format: Some("CD".into()),
                     track_count: Some(2),
+                    discs: vec![],
                     tracks: vec![
                         MbTrack {
                             id: "t1".into(),
@@ -12759,7 +12778,7 @@ mod tests {
     #[test]
     fn cd_import_key_with_identified_disc_opens_overlay() {
         let mut app = App::new();
-        app.cd.last_status = Some(make_identified_status("Abbey Road"));
+        app.cd.apply_status(make_identified_status("Abbey Road"));
         app.handle_cd_import_key();
         assert!(app.import_overlay.is_some(), "overlay should open");
         let o = app.import_overlay.as_ref().unwrap();
@@ -12770,7 +12789,7 @@ mod tests {
     #[test]
     fn overlay_esc_closes() {
         let mut app = App::new();
-        app.cd.last_status = Some(make_identified_status("X"));
+        app.cd.apply_status(make_identified_status("X"));
         app.handle_cd_import_key();
         assert!(app.handle_import_overlay_key(key(crossterm::event::KeyCode::Esc)));
         assert!(app.import_overlay.is_none());
@@ -12780,7 +12799,7 @@ mod tests {
     fn overlay_tab_cycles_focus() {
         use crate::app::ImportField;
         let mut app = App::new();
-        app.cd.last_status = Some(make_identified_status("X"));
+        app.cd.apply_status(make_identified_status("X"));
         app.handle_cd_import_key();
         let start = app.import_overlay.as_ref().unwrap().focus;
         assert!(app.handle_import_overlay_key(key(crossterm::event::KeyCode::Tab)));
@@ -12792,7 +12811,7 @@ mod tests {
     #[test]
     fn overlay_enter_with_empty_selection_blocks_with_toast() {
         let mut app = App::new();
-        app.cd.last_status = Some(make_identified_status("X"));
+        app.cd.apply_status(make_identified_status("X"));
         app.handle_cd_import_key();
         // Deselect all then submit.
         app.handle_import_overlay_key(key(crossterm::event::KeyCode::Char('n')));
@@ -12808,7 +12827,7 @@ mod tests {
     fn overlay_enter_with_selection_queues_rip_and_closes() {
         let mut app = App::new();
         app.music_dir_cache = Some(std::path::PathBuf::from("/tmp/test-music"));
-        app.cd.last_status = Some(make_identified_status("Album"));
+        app.cd.apply_status(make_identified_status("Album"));
         app.handle_cd_import_key();
         assert!(app.handle_import_overlay_key(key(crossterm::event::KeyCode::Enter)));
         assert!(app.import_overlay.is_none(), "overlay closes on confirm");
@@ -12911,7 +12930,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let mut app = App::new();
         app.music_dir_cache = Some(tmp.clone());
-        app.cd.last_status = Some(make_identified_status("Album"));
+        app.cd.apply_status(make_identified_status("Album"));
         app.handle_cd_import_key();
         // make_identified_status produces 2 tracks both selected by default.
         // Build matching destination files so both conflict.
@@ -12965,7 +12984,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let mut app = App::new();
         app.music_dir_cache = Some(tmp.clone());
-        app.cd.last_status = Some(make_identified_status("Album"));
+        app.cd.apply_status(make_identified_status("Album"));
         app.handle_cd_import_key();
         // Default fidelity is FLAC. Pre-create `.m4a` files at the same
         // stem to simulate a prior ALAC rip — fixture has track titles
@@ -12987,6 +13006,54 @@ mod tests {
     }
 
     #[test]
+    fn disc_two_of_a_set_does_not_clash_with_disc_ones_same_titles() {
+        // Both discs have "Song A" and "Song B". Disc 1 is already ripped
+        // (`1-01 - Song A`…); disc 2 (the one in the drive, by disc ID)
+        // writes `2-01 - Song A`…, so it is no conflict and overwrites
+        // nothing.
+        let tmp = std::env::temp_dir().join("zytunes-disc-two-names");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dest_dir = tmp.join("Artist").join("Album");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(dest_dir.join("1-01 - Song A.flac"), b"disc 1").unwrap();
+        std::fs::write(dest_dir.join("1-02 - Song B.flac"), b"disc 1").unwrap();
+
+        let mut status = make_identified_status("Album");
+        if let crate::background::CdStatusEvent::Identified { primary, .. } = &mut status {
+            let mut disc2 = primary.media[0].clone();
+            disc2.position = Some(2);
+            disc2.discs = vec![zytunes::musicbrainz::MbDisc { id: "abc".into() }];
+            primary.media.push(disc2);
+        }
+        let mut app = App::new();
+        app.music_dir_cache = Some(tmp.clone());
+        app.cd.apply_status(status);
+        app.handle_cd_import_key();
+
+        app.handle_import_overlay_key(key(crossterm::event::KeyCode::Enter));
+        assert!(
+            app.import_overlay.is_none(),
+            "no conflict: dispatched at once"
+        );
+        let req = app
+            .pending_bg_commands
+            .iter()
+            .find_map(|c| match c {
+                BgCommand::RipAndImport(req) => Some(req),
+                _ => None,
+            })
+            .expect("rip queued");
+        assert_eq!(req.medium, 1, "disc 2 is ripped");
+
+        // Disc 2 ripped before: that is a conflict.
+        std::fs::write(dest_dir.join("2-01 - Song A.flac"), b"disc 2").unwrap();
+        app.cd.rip = None;
+        app.handle_cd_import_key();
+        app.handle_import_overlay_key(key(crossterm::event::KeyCode::Enter));
+        assert_eq!(app.import_overlay.as_ref().unwrap().conflict_count, 1);
+    }
+
+    #[test]
     fn overlay_overwrite_armed_resets_on_track_toggle() {
         // Changing the selection invalidates the conflict count — armed
         // flag must clear so a new Enter does a fresh pre-scan.
@@ -12995,7 +13062,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let mut app = App::new();
         app.music_dir_cache = Some(tmp.clone());
-        app.cd.last_status = Some(make_identified_status("Album"));
+        app.cd.apply_status(make_identified_status("Album"));
         app.handle_cd_import_key();
         let dest_dir = tmp.join("Artist").join("Album");
         std::fs::create_dir_all(&dest_dir).unwrap();
@@ -13020,7 +13087,7 @@ mod tests {
     fn overlay_enter_without_music_dir_blocks_with_error_toast() {
         let mut app = App::new();
         app.music_dir_cache = None;
-        app.cd.last_status = Some(make_identified_status("Album"));
+        app.cd.apply_status(make_identified_status("Album"));
         app.handle_cd_import_key();
         assert!(app.handle_import_overlay_key(key(crossterm::event::KeyCode::Enter)));
         // Overlay stays open so the user can either configure or cancel.
@@ -14591,7 +14658,7 @@ mod tests {
     #[test]
     fn overlay_does_not_swallow_ctrl_c() {
         let mut app = App::new();
-        app.cd.last_status = Some(make_identified_status("X"));
+        app.cd.apply_status(make_identified_status("X"));
         app.handle_cd_import_key();
         let ev = crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('c'),
@@ -14606,7 +14673,7 @@ mod tests {
     #[test]
     fn overlay_swallows_keys_so_underlying_panel_doesnt_react() {
         let mut app = App::new();
-        app.cd.last_status = Some(make_identified_status("X"));
+        app.cd.apply_status(make_identified_status("X"));
         app.handle_cd_import_key();
         // `t` would open the theme picker in the main dispatcher — must NOT
         // bubble through while the overlay is up.
@@ -14617,7 +14684,7 @@ mod tests {
     #[test]
     fn overlay_space_toggles_track_when_tracks_focused() {
         let mut app = App::new();
-        app.cd.last_status = Some(make_identified_status("X"));
+        app.cd.apply_status(make_identified_status("X"));
         app.handle_cd_import_key();
         // Default focus = Tracks, default cursor = 0 → track 1.
         let before = app.import_overlay.as_ref().unwrap().selected_count();
@@ -17067,6 +17134,7 @@ mod tests {
                 position: Some(1),
                 format: Some("CD".into()),
                 track_count: Some(1),
+                discs: vec![],
                 tracks: vec![Track {
                     id: "trk-1".into(),
                     number: "1".into(),

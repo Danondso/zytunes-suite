@@ -506,6 +506,10 @@ pub struct RipAndImportRequest {
     pub drive: CdDrive,
     pub toc: DiscToc,
     pub release: zytunes::musicbrainz::Release,
+    /// Index into `release.media` of the medium that is the disc in the
+    /// drive: its tracks are the ones ripped and tagged, and its position
+    /// is the disc number.
+    pub medium: usize,
     pub track_positions: Vec<u32>,
     pub fidelity: RipFidelity,
     pub dest_dir: PathBuf,
@@ -2638,12 +2642,12 @@ fn run_rip_and_import(
 
     // Build a quick lookup from track position → MB Track so we can pull
     // the title (for events) and metadata (for tagging) without re-scanning.
-    // ONLY scan the first medium with tracks, mirroring the overlay's
-    // `ImportOverlay::current_tracks` behaviour. Flattening across all
-    // media would cause multi-disc box sets to collide on position
-    // (disc 2 track 1 has `position = 1`, same as disc 1 track 1, and a
-    // BTreeMap overwrite would tag disc 1's rip with disc 2's metadata).
-    let active_medium = req.release.media.iter().find(|m| !m.tracks.is_empty());
+    // ONLY scan the medium that is the disc in the drive (`req.medium`, the
+    // one the overlay showed). Flattening across all media would cause
+    // multi-disc box sets to collide on position (disc 2 track 1 has
+    // `position = 1`, same as disc 1 track 1, and a BTreeMap overwrite
+    // would tag disc 1's rip with disc 2's metadata).
+    let active_medium = req.release.media.get(req.medium);
     let mb_tracks: std::collections::BTreeMap<u32, zytunes::musicbrainz::Track> = active_medium
         .map(|m| m.tracks.iter().cloned())
         .into_iter()
@@ -2687,6 +2691,7 @@ fn run_rip_and_import(
         let dest = ripped_track_destination(
             &req.dest_dir,
             &req.release,
+            active_medium,
             mb_track,
             position,
             req.fidelity.extension(),
