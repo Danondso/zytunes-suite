@@ -7,6 +7,7 @@ use std::sync::{mpsc, Arc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::disc_state::DiscMatch;
 use super::{App, BrowseMode, CdOrigin, DiscPhase, PlayOrigin, TrackInfo};
 use crate::audio::AudioCommand;
 use crate::background::{BgCommand, CdStatusEvent};
@@ -125,6 +126,8 @@ impl App {
             KeyCode::Char('[') => self.cycle_disc_match(false),
             KeyCode::Char(']') => self.cycle_disc_match(true),
             KeyCode::Char('R') => self.relookup_disc(),
+            KeyCode::Char('/') => self.open_disc_search(),
+            KeyCode::Char(c @ ('d' | 'D')) => self.cycle_disc_medium(c == 'd'),
             _ => return false,
         }
         true
@@ -142,7 +145,7 @@ impl App {
         };
         if !disc.cycle_match(forward) {
             let why = if disc.matches.is_empty() {
-                "No MusicBrainz match to choose from — R looks it up again"
+                "No MusicBrainz match to choose from — R looks it up again, / searches"
             } else {
                 "MusicBrainz has only this match for the disc"
             };
@@ -153,6 +156,29 @@ impl App {
         let idx = disc.match_idx;
         let label = disc.current_match().map(match_label).unwrap_or_default();
         self.set_toast(format!("Match {}/{n}: {label}", idx + 1), false);
+    }
+
+    /// Show the next / previous disc of the match's set as the one in the
+    /// drive. Refused while ripping, like the match itself.
+    fn cycle_disc_medium(&mut self, forward: bool) {
+        if self.cd.rip.is_some() {
+            self.set_toast("The rip's release stays until it ends".into(), true);
+            return;
+        }
+        let Some(disc) = self.cd.disc.as_mut() else {
+            return;
+        };
+        if !disc.cycle_medium(forward) {
+            let why = if disc.matches.is_empty() {
+                "No MusicBrainz match yet — / searches for one"
+            } else {
+                "This release has only the one disc"
+            };
+            self.set_toast(why.into(), false);
+            return;
+        }
+        let label = disc.current_match().map(match_label).unwrap_or_default();
+        self.set_toast(label, false);
     }
 
     /// Ask MusicBrainz about the disc again now, instead of waiting out a
@@ -308,12 +334,12 @@ impl App {
     }
 }
 
-/// A match as the view names it: `Artist — Album (GB · 1977 · 0123…)`.
-fn match_label(release: &zytunes::musicbrainz::Release) -> String {
-    let artist = zytunes::musicbrainz::render_artist_credit(&release.artist_credit);
-    match release_details(release) {
-        d if d.is_empty() => format!("{artist} — {}", release.title),
-        d => format!("{artist} — {} ({d})", release.title),
+/// A match as the view names it:
+/// `Artist — Album (disc 2/2) (GB · 1977 · 0123…)`.
+fn match_label(m: &DiscMatch) -> String {
+    match release_details(&m.release) {
+        d if d.is_empty() => m.label(),
+        d => format!("{} ({d})", m.label()),
     }
 }
 
@@ -536,6 +562,44 @@ mod tests {
         assert!(app.import_overlay.is_none());
         assert_eq!(app.cd.disc.as_ref().unwrap().match_idx, 1);
         assert_eq!(titles(&app.cd), ["X", "Y", "Z"]);
+    }
+
+    #[test]
+    fn d_on_the_view_switches_the_disc_of_the_set_and_the_popup_follows() {
+        let mut app = App::new();
+        // Nothing tells the discs apart: it opens on disc 1.
+        let set = two_disc_release("set", &["A", "B", "C"], &["X", "Y", "Z"], [&[], &[]]);
+        app.on_cd_status(identified("d2", set));
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        assert_eq!(titles(&app.cd), ["A", "B", "C"]);
+
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(titles(&app.cd), ["X", "Y", "Z"]);
+        press(&mut app, KeyCode::Char('i'));
+        let overlay = app.import_overlay.as_ref().expect("popup");
+        assert_eq!(overlay.current_tracks()[0].title, "X");
+
+        // Switching back in the popup carries back to the view on close.
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(titles(&app.cd), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn the_disc_of_the_set_cannot_change_mid_rip() {
+        let mut app = App::new();
+        let set = two_disc_release("set", &["A", "B", "C"], &["X", "Y", "Z"], [&[], &[]]);
+        app.on_cd_status(identified("d2", set));
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        app.cd.apply_rip_event(RipEvent::Started {
+            position: 1,
+            current: 1,
+            total: 1,
+        });
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(titles(&app.cd), ["A", "B", "C"]);
     }
 
     #[test]

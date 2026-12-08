@@ -273,7 +273,14 @@ pub fn build_release_diff(
             None
         } else {
             Some(folders.adopt(
-                &ripped_track_destination(music_root, release, mb_track, position, &extension),
+                &ripped_track_destination(
+                    music_root,
+                    release,
+                    Some(medium),
+                    mb_track,
+                    position,
+                    &extension,
+                ),
                 music_root,
             ))
         };
@@ -1911,6 +1918,7 @@ mod tests {
                 position: Some(1),
                 format: Some("CD".into()),
                 track_count: Some(2),
+                discs: vec![],
                 tracks: vec![
                     MbTrack {
                         id: "trk-1".into(),
@@ -3416,6 +3424,16 @@ mod tests {
             .find(|f| f.name == "Track #")
             .expect("Track # field should be present");
         assert_eq!(track_field.proposed.as_deref(), Some("1"));
+        assert_eq!(
+            diff.tracks[0].dest_path.as_deref(),
+            Some(
+                dir.join("Artist")
+                    .join("Album")
+                    .join("2-01 - Disc Two Opener.wav")
+                    .as_path()
+            ),
+            "a multi-disc release names the disc so the discs' track 1s never collide"
+        );
     }
 
     /// When a release's track is credited to "*NSYNC feat. Lisa Lopes" but

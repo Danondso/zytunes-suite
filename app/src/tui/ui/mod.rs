@@ -298,6 +298,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         draw_import_overlay(f, app);
     }
 
+    // The CD view's MusicBrainz search.
+    if app.disc_search.is_some() {
+        disc::draw_disc_search(f, app);
+    }
+
     // Search overlay.
     if app.search_active {
         draw_search_overlay(f, app);
@@ -1777,6 +1782,8 @@ fn draw_keys_panel(f: &mut Frame, app: &App, area: Rect) {
                 ("Enter", "Play track"),
                 ("i", "Import (rip)"),
                 ("[ ]", "Other match"),
+                ("d D", "Other disc of a set"),
+                ("/", "Search MusicBrainz"),
                 ("R", "Look up again"),
                 ("c", "Cancel rip"),
                 ("e", "Eject"),
@@ -2624,7 +2631,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, footer_left_width: u16) {
     });
     let right = match app.browse_mode {
         BrowseMode::Disc => {
-            "⏎:play | i:import | [ ]:match | R:look up | e:eject | c:cancel | ?:help".to_string()
+            "⏎:play | i:import | [ ]:match | d:disc | /:search | R:retry | ?:help".to_string()
         }
         BrowseMode::Device => "v:cycle | a:queue rm | D:delete | C:clr | ?:help".to_string(),
         BrowseMode::Playlists => {
@@ -2840,6 +2847,8 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  Enter       Play the track off the disc (n / p walk the disc)",
         "  i           Import: MusicBrainz match, then rip",
         "  [ / ]       Show the previous / next MusicBrainz match",
+        "  d / D       Next / previous disc of a multi-disc set",
+        "  /           Search MusicBrainz for the disc (artist, album)",
         "  R           Ask MusicBrainz about the disc again",
         "  c           Cancel the rip",
         "  e           Eject the disc",
@@ -3114,6 +3123,11 @@ fn draw_import_match_row(
         )
     } else {
         String::new()
+    };
+    let nav = if overlay.current_match().disc_of().is_some() {
+        format!("{nav}  (d) other disc")
+    } else {
+        nav
     };
     let line = Line::from(vec![
         Span::styled(prefix, Style::default().fg(t.accent_secondary)),
@@ -4643,6 +4657,128 @@ mod tests {
         let screen = screen_text(&term);
         assert!(screen.contains("Tag manager") || screen.contains("File into library"));
         assert!(screen.contains(msg), "{screen}");
+    }
+
+    /// On the CD view with a three-track disc `d2` the lookup matched to a
+    /// two-disc set whose discs nothing tells apart (so it shows disc 1).
+    fn on_disc_view_with_a_set() -> App {
+        use crate::background::{BgEvent, CdStatusEvent};
+        let medium = |pos: u32, prefix: &str| {
+            serde_json::json!({
+                "position": pos, "format": "CD", "track-count": 3,
+                "tracks": (1..=3).map(|i| serde_json::json!({
+                    "id": format!("{prefix}{i}"), "number": i.to_string(),
+                    "position": i, "title": format!("{prefix} song {i}"),
+                })).collect::<Vec<_>>(),
+            })
+        };
+        let set: zytunes::musicbrainz::Release = serde_json::from_value(serde_json::json!({
+            "id": "set", "title": "The Set", "country": "GB",
+            "artist-credit": [{"name": "Band"}],
+            "media": [medium(1, "First"), medium(2, "Second")],
+        }))
+        .unwrap();
+        let toc = zytunes::cd::discid::DiscToc {
+            first_track: 1,
+            last_track: 3,
+            lead_out_lba: 15_150,
+            tracks: [150, 7_650, 12_150]
+                .iter()
+                .enumerate()
+                .map(|(i, &offset_lba)| zytunes::cd::discid::TocTrack {
+                    number: i as u8 + 1,
+                    offset_lba,
+                })
+                .collect(),
+        };
+        let mut app = App::new();
+        app.handle_bg_event(BgEvent::CdStatus(CdStatusEvent::Identified {
+            drive: zytunes::cd::drive::CdDrive {
+                path: "/dev/sr0".into(),
+                name: "Optical".into(),
+                media_present: Some(true),
+            },
+            toc,
+            mb_disc_id: "d2".into(),
+            primary: Box::new(set),
+            alternates: vec![],
+        }));
+        app.toggle_browse_mode();
+        app.close_import_overlay();
+        app
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode) {
+        let (cmd_tx, _) = std::sync::mpsc::channel();
+        let (audio_tx, _) = std::sync::mpsc::channel();
+        app.handle_key(
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::empty()),
+            &cmd_tx,
+            &audio_tx,
+        );
+    }
+
+    fn render(app: &App) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        screen_text(&term)
+    }
+
+    #[test]
+    fn the_disc_view_says_which_disc_of_a_set_it_shows() {
+        let mut app = on_disc_view_with_a_set();
+        let screen = render(&app);
+        assert!(screen.contains("DISC 1/2"), "{screen}");
+        assert!(screen.contains("d other disc"), "{screen}");
+        assert!(screen.contains("First song 1"), "{screen}");
+
+        press(&mut app, crossterm::event::KeyCode::Char('d'));
+        let screen = render(&app);
+        assert!(screen.contains("DISC 2/2"), "{screen}");
+        assert!(screen.contains("Second song 1"), "{screen}");
+    }
+
+    #[test]
+    fn the_disc_search_lists_hits_with_a_disc_this_long_first_and_marked() {
+        use crate::background::{BgCommand, BgEvent};
+        let mut app = on_disc_view_with_a_set();
+        press(&mut app, crossterm::event::KeyCode::Char('/'));
+        let screen = render(&app);
+        assert!(
+            screen.contains("Search MusicBrainz for this disc"),
+            "{screen}"
+        );
+        assert!(screen.contains("Artist: Band"), "{screen}");
+        assert!(screen.contains("Album : The Set"), "{screen}");
+
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        let token = app
+            .pending_bg_commands
+            .iter()
+            .find_map(|c| match c {
+                BgCommand::MbSearchReleases { token, .. } => Some(*token),
+                _ => None,
+            })
+            .expect("search sent");
+        let hit = |id: &str, tracks: u32| -> zytunes::musicbrainz::ReleaseSearchHit {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "title": id, "artist-credit": [{"name": "Band"}],
+                "media": [{"format": "CD", "track-count": tracks}],
+            }))
+            .unwrap()
+        };
+        app.handle_bg_event(BgEvent::MbSearchResults {
+            token,
+            result: Ok(vec![hit("Long One", 12), hit("Fits", 3)]),
+        });
+        let screen = render(&app);
+        let fits = screen.find("✓ Band — Fits").expect(&screen);
+        let long = screen.find("Band — Long One").expect(&screen);
+        assert!(
+            fits < long,
+            "the hit with a 3-track disc lists first\n{screen}"
+        );
+        assert!(screen.contains("✓ has a 3-track disc"), "{screen}");
     }
 
     #[test]

@@ -29,10 +29,14 @@ struct Modal {
 
 /// Every modal, in key priority order: the one list both
 /// [`App::handle_key`] and [`App::modal_open`] read, so a new modal is
-/// added once. A modal claims every key while open, except the CD import
-/// overlay, which lets some fall through (Ctrl-C, so the quit hatch still
+/// added once. A modal claims every key while open, except the CD search
+/// and the CD import overlay, which let some fall through (Ctrl-C, so the quit hatch still
 /// works) to the modals and global map after it.
 const MODALS: &[Modal] = &[
+    Modal {
+        open: |a| a.disc_search.is_some(),
+        handle: |a, k, _| a.handle_disc_search_key(k),
+    },
     Modal {
         open: |a| a.import_overlay.is_some(),
         handle: |a, k, _| a.handle_import_overlay_key(k),

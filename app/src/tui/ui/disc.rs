@@ -222,11 +222,17 @@ pub(super) fn draw_disc_view(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The full-width line under the drive: why a lookup failed, or which of
-/// several MusicBrainz matches the rows show. `None` when neither applies.
+/// several MusicBrainz matches, and which disc of a set, the rows show.
+/// `None` when there is nothing to choose between.
 fn detail_line(t: &Theme, disc: &DiscSession, app: &App) -> Option<Line<'static>> {
     let dim = Style::default().fg(t.dim_text);
+    let badge = Style::default()
+        .fg(t.accent_secondary)
+        .add_modifier(Modifier::BOLD);
+    let disc_of = disc.current_match().and_then(|m| m.disc_of());
     match &disc.phase {
-        DiscPhase::Unknown { reason } => {
+        // A failed lookup with no match from a search: say why.
+        DiscPhase::Unknown { reason } if disc.matches.is_empty() => {
             // A server's error body can run to many lines; the first says it.
             let first = reason.lines().next().unwrap_or_default();
             Some(Line::from(vec![
@@ -234,22 +240,29 @@ fn detail_line(t: &Theme, disc: &DiscSession, app: &App) -> Option<Line<'static>
                 Span::styled("  R asks again", dim),
             ]))
         }
-        _ if disc.matches.len() > 1 && app.cd.rip.is_none() => {
+        _ if (disc.matches.len() > 1 || disc_of.is_some()) && app.cd.rip.is_none() => {
             let details = disc
                 .current_match()
-                .map(crate::app::release_details)
+                .map(|m| crate::app::release_details(&m.release))
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "no country / date / barcode".into());
-            Some(Line::from(vec![
-                Span::styled(
+            let mut spans = Vec::new();
+            let mut hints = Vec::new();
+            if disc.matches.len() > 1 {
+                spans.push(Span::styled(
                     format!("MATCH {}/{} ", disc.match_idx + 1, disc.matches.len()),
-                    Style::default()
-                        .fg(t.accent_secondary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(details, Style::default().fg(t.header_text)),
-                Span::styled("  [ ] other match", dim),
-            ]))
+                    badge,
+                ));
+                hints.push("[ ] other match");
+            }
+            if let Some((n, of)) = disc_of {
+                spans.push(Span::styled(format!("DISC {n}/{of} "), badge));
+                hints.push("d other disc");
+            }
+            hints.push("/ search");
+            spans.push(Span::styled(details, Style::default().fg(t.header_text)));
+            spans.push(Span::styled(format!("  {}", hints.join(" · ")), dim));
+            Some(Line::from(spans))
         }
         _ => None,
     }
@@ -333,7 +346,7 @@ fn drive_canvas(
     let led = if ejected_since.is_some() {
         Led::Off
     } else {
-        led_state(&disc.phase, ripping, since_intro)
+        led_state(disc.shown_phase(), ripping, since_intro)
     };
     let (glyph, color) = match led {
         Led::Off => ('○', t.dim_text),
@@ -431,7 +444,7 @@ fn draw_hud(
             accent,
         )
     } else {
-        match &disc.phase {
+        match disc.shown_phase() {
             DiscPhase::Reading => Span::styled(
                 "▶ QUERYING MUSICBRAINZ…",
                 if flash_on {
@@ -452,7 +465,7 @@ fn draw_hud(
                 },
             ),
             DiscPhase::Unknown { .. } => Span::styled(
-                "✗ UNKNOWN DISC — R TO ASK AGAIN",
+                "✗ UNKNOWN DISC — R ASKS AGAIN · / SEARCHES",
                 t.error().add_modifier(Modifier::BOLD),
             ),
         }
@@ -607,6 +620,120 @@ fn status_cell(t: &Theme, row: &DiscRow, ripping: bool, frame: usize) -> Cell<'s
 fn format_ms(ms: u64) -> String {
     let secs = ms / 1000;
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// The CD view's MusicBrainz search (`/`): the artist / album fields, then
+/// the hits, releases with a disc as long as this one first (`✓`).
+pub(super) fn draw_disc_search(f: &mut Frame, app: &App) {
+    use crate::app::{hit_label, DiscSearchPhase, SearchInputField};
+    use ratatui::widgets::Clear;
+
+    let Some(search) = app.disc_search.as_ref() else {
+        return;
+    };
+    let t = app.theme();
+    let area = f.area();
+    let width = (area.width * 70 / 100)
+        .clamp(44, 96)
+        .min(area.width.saturating_sub(2));
+    let height = match search.phase {
+        DiscSearchPhase::Results => (search.hits.len() as u16 + 4).clamp(6, 18),
+        _ => 7,
+    }
+    .min(area.height.saturating_sub(2));
+    let rect = Rect::new(
+        area.width.saturating_sub(width) / 2,
+        area.height.saturating_sub(height) / 3,
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let block = t
+        .block()
+        .style(t.modal())
+        .border_style(Style::default().fg(t.selection_bg))
+        .title(" Search MusicBrainz for this disc ");
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let dim = t.modal_dim();
+    let key = Style::default()
+        .fg(t.header_text)
+        .add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match search.phase {
+        DiscSearchPhase::Input => {
+            for (field, label, value) in [
+                (SearchInputField::Artist, "Artist", &search.artist),
+                (SearchInputField::Album, "Album ", &search.album),
+            ] {
+                let focused = search.field == field;
+                let cursor = if focused { "█" } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if focused { "▶ " } else { "  " },
+                        Style::default().fg(t.accent_secondary),
+                    ),
+                    Span::styled(format!("{label}: "), key),
+                    Span::raw(format!("{value}{cursor}")),
+                ]));
+            }
+            lines.push(match &search.error {
+                Some(e) => Line::from(Span::styled(
+                    format!("  ✗ {}", e.lines().next().unwrap_or_default()),
+                    t.error(),
+                )),
+                None => Line::raw(""),
+            });
+            lines.push(Line::from(Span::styled(
+                "  Tab: other field · Enter: search · Esc: close",
+                dim,
+            )));
+        }
+        DiscSearchPhase::Searching => {
+            lines.push(Line::raw("  Searching MusicBrainz…"));
+            lines.push(Line::from(Span::styled("  Esc: back to the search", dim)));
+        }
+        DiscSearchPhase::Loading => {
+            lines.push(Line::raw("  Loading the release's track list…"));
+            lines.push(Line::from(Span::styled("  Esc: back to the search", dim)));
+        }
+        DiscSearchPhase::Results if search.hits.is_empty() => {
+            lines.push(Line::raw("  No releases found."));
+            lines.push(Line::from(Span::styled("  Esc: change the search", dim)));
+        }
+        DiscSearchPhase::Results => {
+            let visible = (inner.height as usize).saturating_sub(2).max(1);
+            let scroll = search.hit_idx.saturating_sub(visible - 1);
+            for (i, hit) in search.hits.iter().enumerate().skip(scroll).take(visible) {
+                let mark = if search.fits(hit) { "✓ " } else { "  " };
+                let text = format!("{mark}{}", hit_label(hit));
+                let style = if i == search.hit_idx {
+                    Style::default()
+                        .bg(t.selection_bg)
+                        .fg(t.selection_text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    t.modal()
+                };
+                lines.push(Line::from(Span::styled(text, style)));
+            }
+            if let Some(e) = &search.error {
+                lines.push(Line::from(Span::styled(
+                    format!("✗ {}", e.lines().next().unwrap_or_default()),
+                    t.error(),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "✓ has a {}-track disc · ↑↓ choose · Enter: use it · Esc: change the search",
+                    search.toc_tracks
+                ),
+                dim,
+            )));
+        }
+    }
+    f.render_widget(Paragraph::new(lines).style(t.modal()), inner);
 }
 
 #[cfg(test)]
