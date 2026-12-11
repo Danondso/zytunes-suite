@@ -13,7 +13,7 @@ A Rust tool for syncing music (and photos/videos on Zune) to a Microsoft Zune, c
 ## What works
 
 - **Multi-device detection** — scans for Microsoft Zune (VID `0x045e`, classic models + Zune HD PID `0x063e`), classic iPod via `rusb` plus mounted-volume probing, and Philips GoGear flash players (VID `0x0471`, ViBE PID `0x20b6` and other known MSC PIDs). CLI and TUI iterate registered backends and open a session against whichever device is connected. A GoGear that is plugged in but not mounted is still detected so the TUI can ask you to mount the volume (override with `GOGEAR_MOUNT_PATH`)
-- **MTPZ authentication (Zune)** — the Zune requires Microsoft's encrypted MTPZ handshake before exposing storage. Handled automatically by `zune-mtp` (IOKit on macOS, libusb on Linux). Credentials are **not shipped**: copy a 5-line hex `.mtpz-data` file to `~/.mtpz-data`, or set `mtpz_data` / `ZYTUNES_MTPZ_DATA`. iPod sync does not use this file
+- **MTPZ authentication (Zune)** — the Zune requires Microsoft's encrypted MTPZ handshake before exposing storage. Handled automatically by `zune-mtp` (IOKit on macOS, libusb on Linux). Credentials are **not shipped**: copy a 5-line hex `.mtpz-data` file to `~/.mtpz-data`, or set `mtpz_data` / `ZYTUNES_MTPZ_DATA`. iPod sync does not use this file. Zunes on v1.0 firmware sync over plain MTP without it (see [Zune authentication](#zune-authentication))
 - **iPod Classic sync** — full music sync via a pure-Rust `ipod-db` crate. iTunesDB parser/writer with hash58 signing, ArtworkDB + ITHMB thumbnails, from-scratch libgpod-ported mhit writer for new tracks, and raw blob replay for lossless round-trip of existing tracks
 - **Philips GoGear sync** — USB mass-storage (no MTP). Music lands under `MUSIC/{Artist}/{Album}/` as MP3/WMA/WAV; other formats transcode to MP3. Firmware-owned `_system/` is never listed or deleted. Playlist/photo/video sync is not implemented. The ViBE indexes ID3 after you unplug
 - **File listing** — `ls [path]` enumerates storage and prints the device's directory tree (device browser in the TUI shows human-readable `Artist/Album/Title.ext` paths on the iPod instead of the hashed F-dir filenames)
@@ -398,8 +398,13 @@ cp /path/to/.mtpz-data ~/.mtpz-data
 mtpz_data = "/path/to/.mtpz-data"
 ```
 
-Without a readable file at the resolved path, Zune connect/sync fails at
-the handshake. The iPod backend does not use it. See
+Without a readable file at the resolved path, or when the handshake fails,
+zytunes falls back to plain MTP (`SendObjectInfo`/`SendObject` into
+`/Music/<Artist>/<Album>`, no album art). Zunes on v1.0 firmware don't
+enforce MTPZ trust, so they sync this way with no credentials at all;
+firmware that does enforce it rejects the writes. Set
+`ZYTUNES_ZUNE_PLAIN_MTP=1` to skip the handshake even when keys are
+present. The iPod backend does not use the file. See
 [libmtp-zune](https://github.com/kbhomes/libmtp-zune) for protocol notes.
 
 ### Config file
@@ -451,6 +456,7 @@ USB-level debug logging can be enabled via environment variables:
 ```
 IOKIT_USB_DEBUG=1 cargo run       # Trace native IOKit USB reads/writes
 ZYTUNES_DUMP_ART=1 cargo run      # Dump the exact JPEG bytes sent for album art to /tmp/zytunes-last-art.jpg
+ZYTUNES_USB_RESET=1 cargo run     # Linux/libusb: reset the Zune on open (only for a device stuck in cold suspend)
 ```
 
 Zune diagnostic probes (MTP session required):
