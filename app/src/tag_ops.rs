@@ -1669,7 +1669,7 @@ enum MoveFailure {
 /// if a file appears at the chosen name after it was looked at: the move
 /// itself refuses to take an occupied name ([`move_no_replace`]), and the
 /// next name is tried.
-fn move_to_free_name(src: &Path, dest: &Path) -> Result<PathBuf, String> {
+pub(crate) fn move_to_free_name(src: &Path, dest: &Path) -> Result<PathBuf, String> {
     move_to_free_name_with(src, dest, &move_no_replace)
 }
 

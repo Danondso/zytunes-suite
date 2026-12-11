@@ -243,6 +243,14 @@ impl MtpSession {
         parse_object_info(&data)
     }
 
+    /// Download an object's bytes (GetObject). The whole object is held in
+    /// memory, which suits audio files; callers should check the length
+    /// against the object's `compressed_size`, since a transfer that ends
+    /// early is not an error at this layer.
+    pub fn get_object(&mut self, handle: u32) -> Result<Vec<u8>, MtpError> {
+        self.execute_data_in(OperationCode::GetObject, &[handle])
+    }
+
     /// Delete an object by handle.
     pub fn delete_object(&mut self, handle: u32) -> Result<(), MtpError> {
         let resp = self.execute_simple(OperationCode::DeleteObject, &[handle])?;
