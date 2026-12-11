@@ -7,6 +7,7 @@
 //! same size counts as dumped, so a second run picks up where the first
 //! stopped.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use crate::library_layout::sanitise_filename_component;
@@ -44,17 +45,20 @@ pub struct DumpSummary {
     pub failed: Vec<(String, String)>,
     /// Set when the device went away; the tracks after it were not tried.
     pub aborted: Option<String>,
+    /// The caller stopped the run between tracks.
+    pub cancelled: bool,
+    /// Tracks after an abort or cancel.
     pub not_tried: usize,
 }
 
 /// Copy `tracks` from `session` into `root`, calling `on_event` once per
-/// track. A track that fails is reported and skipped; a device that goes
-/// away ends the run.
+/// track; it returns `Break` to stop the run there (a cancel). A track that
+/// fails is reported and skipped; a device that goes away ends the run.
 pub fn dump_tracks(
     session: &mut dyn DeviceSession,
     tracks: &[DeviceEntry],
     root: &Path,
-    on_event: &mut dyn FnMut(DumpEvent),
+    on_event: &mut dyn FnMut(DumpEvent) -> ControlFlow<()>,
 ) -> DumpSummary {
     let mut summary = DumpSummary::default();
     let total = tracks.len();
@@ -68,28 +72,34 @@ pub fn dump_tracks(
             dest,
             error,
         };
-        if let Some(existing) = already_dumped(&dest, entry.size) {
+        let flow = if let Some(existing) = already_dumped(&dest, entry.size) {
             summary.already_there += 1;
-            on_event(event(DumpStatus::AlreadyThere, Some(&existing), None));
-            continue;
-        }
-        match copy_one(session, entry, &dest) {
-            Ok(landed) => {
-                summary.copied += 1;
-                on_event(event(DumpStatus::Copied, Some(&landed), None));
+            on_event(event(DumpStatus::AlreadyThere, Some(&existing), None))
+        } else {
+            match copy_one(session, entry, &dest) {
+                Ok(landed) => {
+                    summary.copied += 1;
+                    on_event(event(DumpStatus::Copied, Some(&landed), None))
+                }
+                Err(DeviceError::DeviceGone(msg)) => {
+                    let _ = on_event(event(DumpStatus::Failed, None, Some(&msg)));
+                    summary.failed.push((entry.name.clone(), msg.clone()));
+                    summary.aborted = Some(msg);
+                    summary.not_tried = total - (i + 1);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let flow = on_event(event(DumpStatus::Failed, None, Some(&msg)));
+                    summary.failed.push((entry.name.clone(), msg));
+                    flow
+                }
             }
-            Err(DeviceError::DeviceGone(msg)) => {
-                on_event(event(DumpStatus::Failed, None, Some(&msg)));
-                summary.failed.push((entry.name.clone(), msg.clone()));
-                summary.aborted = Some(msg);
-                summary.not_tried = total - (i + 1);
-                break;
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                on_event(event(DumpStatus::Failed, None, Some(&msg)));
-                summary.failed.push((entry.name.clone(), msg));
-            }
+        };
+        if flow.is_break() {
+            summary.cancelled = true;
+            summary.not_tried = total - (i + 1);
+            break;
         }
     }
     summary
@@ -255,7 +265,7 @@ mod tests {
     }
 
     fn run(dev: &mut FakeDevice, tracks: &[DeviceEntry], root: &Path) -> DumpSummary {
-        dump_tracks(dev, tracks, root, &mut |_| {})
+        dump_tracks(dev, tracks, root, &mut |_| ControlFlow::Continue(()))
     }
 
     fn files_under(root: &Path) -> Vec<String> {
@@ -432,6 +442,25 @@ mod tests {
     }
 
     #[test]
+    fn breaking_from_an_event_stops_the_run_there() {
+        let root = fresh_dir("cancel");
+        let tracks: Vec<_> = (1..=3)
+            .map(|i| track(i, &format!("A/X/{i}.mp3"), b"data"))
+            .collect();
+        let mut dev = device(&tracks.iter().map(|t| (t, &b"data"[..])).collect::<Vec<_>>());
+        let s = dump_tracks(&mut dev, &tracks, &root, &mut |e| {
+            if e.index == 1 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(s.cancelled);
+        assert_eq!((s.copied, s.not_tried), (1, 2));
+        assert_eq!(dev.exported, [1]);
+    }
+
+    #[test]
     fn events_report_every_track_in_order() {
         let root = fresh_dir("events");
         let a = track(1, "A/X/1.mp3", b"one");
@@ -440,7 +469,8 @@ mod tests {
         dev.fail.insert(2, DeviceError::Other("nope".into()));
         let mut seen = Vec::new();
         dump_tracks(&mut dev, &[a, b], root.as_path(), &mut |e| {
-            seen.push((e.index, e.total, e.status, e.error.map(str::to_owned)))
+            seen.push((e.index, e.total, e.status, e.error.map(str::to_owned)));
+            ControlFlow::Continue(())
         });
         assert_eq!(
             seen,

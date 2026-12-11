@@ -8,6 +8,9 @@ pub struct Config {
     pub music_dir: Option<String>,
     pub photo_dir: Option<String>,
     pub video_dir: Option<String>,
+    /// Where `B` (TUI) copies the device's music. Unset or blank uses
+    /// `~/zytunes-dump`. See [`Config::resolve_dump_dir`].
+    pub dump_dir: Option<String>,
     /// Shared cache root (dirlib scans, album art, default stem cache,
     /// model checkpoints, play history). Unset uses `~/.cache/zytunes`.
     /// A blank string reads as unset. Does not relocate device-scoped
@@ -242,6 +245,18 @@ fn config_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("config.toml"))
 }
 
+impl Config {
+    /// The folder `B` dumps the device into: `dump_dir`, or
+    /// `$HOME/zytunes-dump` when that is unset or blank. `None` only when
+    /// neither is available.
+    pub fn resolve_dump_dir(&self) -> Option<PathBuf> {
+        match self.dump_dir.as_deref().map(str::trim) {
+            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+            _ => std::env::var_os("HOME").map(|h| PathBuf::from(h).join("zytunes-dump")),
+        }
+    }
+}
+
 pub fn load() -> Config {
     let path = match config_path() {
         Some(p) => p,
@@ -315,6 +330,24 @@ music_dir = "/home/user/Music"
             let serialized = toml::to_string_pretty(&config).unwrap();
             let deserialized: Config = toml::from_str(&serialized).unwrap();
             assert_eq!(deserialized.show_player, pref);
+        }
+    }
+
+    #[test]
+    fn dump_dir_uses_the_setting_and_falls_back_on_blank() {
+        let set = Config {
+            dump_dir: Some("/backups/zune".into()),
+            ..Config::default()
+        };
+        assert_eq!(set.resolve_dump_dir(), Some(PathBuf::from("/backups/zune")));
+        let blank = Config {
+            dump_dir: Some("  ".into()),
+            ..Config::default()
+        };
+        if let Some(home) = std::env::var_os("HOME") {
+            let fallback = Some(PathBuf::from(home).join("zytunes-dump"));
+            assert_eq!(blank.resolve_dump_dir(), fallback);
+            assert_eq!(Config::default().resolve_dump_dir(), fallback);
         }
     }
 

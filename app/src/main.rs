@@ -497,6 +497,7 @@ fn cmd_dump(dest: &str) -> Result<(), String> {
             (None, None) => String::new(),
         };
         println!("[{}/{}] {what} {}{detail}", e.index, e.total, e.entry.name);
+        std::ops::ControlFlow::Continue(())
     });
 
     println!(

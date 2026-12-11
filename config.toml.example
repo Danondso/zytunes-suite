@@ -52,6 +52,11 @@
 # "halfblock" (default) | "ascii"
 # album_art_style = "halfblock"
 
+# Where `B` copies every track off the device (the CLI takes the
+# folder as an argument: `zytunes dump <dir>`).
+# Default: ~/zytunes-dump
+# dump_dir = "/Users/you/zytunes-dump"
+
 # Now-playing soundbar. Omit the key to follow the active theme.
 # `W` overrides until you pick a theme again.
 # "meters" | "eq" | "mirror" | "pulse" | "dots"

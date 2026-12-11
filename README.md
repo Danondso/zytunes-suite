@@ -19,7 +19,7 @@ A Rust tool for syncing music (and photos/videos on Zune) to a Microsoft Zune, c
 - **File listing** — `ls [path]` enumerates storage and prints the device's directory tree (device browser in the TUI shows human-readable `Artist/Album/Title.ext` paths on the iPod instead of the hashed F-dir filenames)
 - **Music push** — `push <files...>` uploads music files to the device with proper metadata
 - **Music removal** — `rm <device-paths...>` removes files/folders from the device (leaf-first for directories; firmware `DeleteObject` on a non-empty folder does not cascade)
-- **Music dump** — `dump <dir>` copies every track off the connected Zune, iPod, or GoGear into `<dir>/Artist/Album/`, byte for byte (tags and art as the device holds them). iPod files, stored under hashed names, are named `NN - Title` from the iTunesDB. Nothing in `<dir>` is overwritten: a different file at a name gets a numbered sibling (`Song (2).mp3`). Re-running skips tracks already copied, so after an unplug or a dead USB session, replug and run it again to continue
+- **Music dump** — `dump <dir>` copies every track off the connected Zune, iPod, or GoGear into `<dir>/Artist/Album/`, byte for byte (tags and art as the device holds them). iPod files, stored under hashed names, are named `NN - Title` from the iTunesDB. Nothing in `<dir>` is overwritten: a different file at a name gets a numbered sibling (`Song (2).mp3`). Re-running skips tracks already copied, so after an unplug or a dead USB session, replug and run it again to continue. In the TUI, `B` in Device mode does the same into `dump_dir` (config; default `~/zytunes-dump`)
 - **Music library sync** — `sync <type> <name>` syncs tracks by artist, album, or track name by scanning a local music folder. Detects duplicates already on device and skips them. The TUI's queued sync also filters out tracks already on the device before dispatching the sync
 - **Library scan** — `scan` pre-warms the directory-library cache without opening the TUI. With `fingerprinting` left on it also computes Chromaprint up front, so the TUI's background pass has nothing left to do
 - **Photo & video sync (Zune)** — `photo-sync [dir]` and `video-sync [dir]` push images and videos to the Zune's Pictures/Video stores. Videos are transcoded to WMV2/WMAv2 via ffmpeg; photos are JPEG-normalised and resized to fit 240×320. iPod photo/video sync is not implemented
@@ -153,6 +153,7 @@ Bindings are context-sensitive. An open modal (search, help, CD import, tag mana
 | `D` | Confirm and execute the removal queue |
 | `C` | Clear the removal queue |
 | `U` | Dedupe copies on the device, keeping the newest |
+| `B` | Dump: confirm, then copy every track off the device into `dump_dir` (default `~/zytunes-dump`). Progress shows in the sync bar; `Esc` stops it between tracks. Press it again later to pick up where it stopped |
 | `X` | Confirm-clear the playback cache |
 
 **Sync**

@@ -82,6 +82,10 @@ const MODALS: &[Modal] = &[
         handle: |a, k, _| a.handle_stem_bulk_confirm_key(k),
     },
     Modal {
+        open: |a| a.pending_dump.is_some(),
+        handle: |a, k, tx| a.handle_dump_confirm_key(k, tx),
+    },
+    Modal {
         open: |a| a.pending_removal.is_some(),
         handle: |a, k, tx| a.handle_removal_confirm_key(k, tx),
     },
@@ -413,6 +417,20 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.stem_panel_move(1),
             KeyCode::Char('u') => self.stem_panel_request_uninstall(),
             KeyCode::Char('c') => self.stem_panel_request_clear_cache(),
+            _ => {}
+        }
+        true
+    }
+
+    /// Device dump confirmation (`B`).
+    fn handle_dump_confirm_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<BgCommand>) -> bool {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.start_device_dump(cmd_tx);
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.pending_dump = None;
+            }
             _ => {}
         }
         true
@@ -786,6 +804,9 @@ impl App {
             }
             KeyCode::Char('U') if self.browse_mode == BrowseMode::Device => {
                 self.dedupe_device(cmd_tx);
+            }
+            KeyCode::Char('B') if self.browse_mode == BrowseMode::Device => {
+                self.request_device_dump();
             }
             _ => {}
         }

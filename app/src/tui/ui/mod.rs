@@ -240,6 +240,10 @@ pub fn draw(f: &mut Frame, app: &App) {
         draw_confirm_cache_clear(f, app);
     }
 
+    if let Some(ref dest) = app.pending_dump {
+        draw_confirm_dump(f, app, dest);
+    }
+
     if let Some(ref consent) = app.stems.consent {
         draw_stem_consent(f, app, consent);
     }
@@ -1831,6 +1835,7 @@ fn draw_keys_panel(f: &mut Frame, app: &App, area: Rect) {
                     ("r", "Refresh"),
                     ("d", "Disconnect"),
                     ("U", "Dedupe"),
+                    ("B", "Dump to disk"),
                     ("D", "Execute rm"),
                 ]
             } else {
@@ -2740,6 +2745,38 @@ fn draw_confirm_cache_clear(f: &mut Frame, app: &App) {
     f.render_widget(p, rect);
 }
 
+fn draw_confirm_dump(f: &mut Frame, app: &App, dest: &std::path::Path) {
+    let t = app.theme();
+    let area = f.area();
+    let lines = vec![
+        Line::from(""),
+        Line::from(" Copy every track on the device into"),
+        Line::from(format!(" {}", dest.display())),
+        Line::from(Span::styled(
+            " Files already there are skipped; nothing is overwritten.",
+            t.modal_dim(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(" Enter/y:start  Esc/n:cancel", t.modal_dim())),
+    ];
+    let longest = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let w = (longest + 3).max(40).min(area.width.saturating_sub(4));
+    let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let x = (area.width.saturating_sub(w)) / 2;
+    let y = (area.height.saturating_sub(h)) / 2;
+    let rect = Rect::new(x, y, w, h);
+
+    f.render_widget(Clear, rect);
+    let block = t
+        .block()
+        .style(t.modal())
+        .border_style(t.success())
+        .title(" Dump Device ")
+        .title_alignment(Alignment::Center);
+    let p = Paragraph::new(lines).block(block).style(t.modal());
+    f.render_widget(p, rect);
+}
+
 fn draw_toast(f: &mut Frame, app: &App, msg: &str, is_error: bool) {
     let t = app.theme();
     let area = f.area();
@@ -2840,6 +2877,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  D           Confirm / execute removal queue",
         "  C           Clear removal queue",
         "  U           Dedupe (keep newest copy)",
+        "  B           Dump: copy every track into dump_dir",
         "  d           Disconnect (when queue/playlists do not claim it)",
         "",
         "  CD view",
