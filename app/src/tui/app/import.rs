@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use zytunes::cd::discid::DiscToc;
 use zytunes::cd::drive::CdDrive;
 use zytunes::cd::rip::RipFidelity;
-use zytunes::musicbrainz::{render_artist_credit, Release, Track as MbTrack};
+use zytunes::musicbrainz::{Release, Track as MbTrack};
+
+use super::disc_state::DiscMatch;
 
 /// Which subsection of the overlay currently has keyboard focus. The
 /// overlay's key dispatcher consults this to interpret arrow keys,
@@ -68,11 +70,13 @@ pub struct ImportOverlay {
     /// so the user can copy it when submitting unknown discs to MB.
     #[allow(dead_code)]
     pub mb_disc_id: String,
-    /// All releases MB returned, primary first. The user picks one via
-    /// `release_idx`. Non-public: invariants (non-empty, `release_idx <
-    /// releases.len()`) are upheld by the impl methods; external code
-    /// reads through `release_count` / `current_release`.
-    pub(super) releases: Vec<Release>,
+    /// Every release matched to the disc (the CD view's matches), each
+    /// with the disc of its set that is in the drive. The user picks one
+    /// via `release_idx`, and the disc of a set with `d` / `D`.
+    /// Non-public: invariants (non-empty, `release_idx < releases.len()`)
+    /// are upheld by the impl methods; external code reads through
+    /// `release_count` / `current_match`.
+    pub(super) releases: Vec<DiscMatch>,
     /// Index into `releases`. Always valid (`< releases.len()`).
     pub release_idx: usize,
     /// Per-track include flag, keyed by track position from the chosen
@@ -103,20 +107,20 @@ pub struct ImportOverlay {
 }
 
 impl ImportOverlay {
-    /// Open with a primary release as the initial selection. All tracks
-    /// from `primary` start selected; `alternates` populate the picker.
+    /// Open on `releases[0]` with all its tracks selected; the rest
+    /// populate the picker. `None` when `releases` is empty: there is
+    /// nothing to import.
     pub fn new(
         drive: CdDrive,
         toc: DiscToc,
         mb_disc_id: String,
-        primary: Release,
-        alternates: Vec<Release>,
+        releases: Vec<DiscMatch>,
         default_fidelity: RipFidelity,
         auto_eject_default: bool,
-    ) -> Self {
-        let mut releases = Vec::with_capacity(1 + alternates.len());
-        releases.push(primary);
-        releases.extend(alternates);
+    ) -> Option<Self> {
+        if releases.is_empty() {
+            return None;
+        }
 
         let fidelity_idx = RipFidelity::all()
             .iter()
@@ -138,7 +142,7 @@ impl ImportOverlay {
             overwrite_armed: false,
         };
         overlay.reset_selection_for_current_release();
-        overlay
+        Some(overlay)
     }
 
     /// Total number of releases the user can cycle through. External
@@ -158,32 +162,47 @@ impl ImportOverlay {
     /// `.clear()` it, so the invariant `release_idx < releases.len()`
     /// holds for the lifetime of an overlay. `debug_assert!` catches
     /// any future regression that breaks it from inside the impl.
-    pub fn current_release(&self) -> &Release {
+    pub fn current_match(&self) -> &DiscMatch {
         debug_assert!(
             !self.releases.is_empty(),
-            "ImportOverlay::releases is empty — `new()` guarantees a primary entry"
+            "ImportOverlay::releases is empty — `new()` refuses that"
         );
         let idx = self.release_idx.min(self.releases.len().saturating_sub(1));
         &self.releases[idx]
     }
 
-    /// Tracks of the current release (drawn from the first medium with any
-    /// tracks). A real audio CD has exactly one medium; multi-disc box
-    /// sets get the first one and a UI follow-up for Phase 3+.
-    pub fn current_tracks(&self) -> &[MbTrack] {
-        self.current_release()
-            .media
-            .iter()
-            .find(|m| !m.tracks.is_empty())
-            .map(|m| m.tracks.as_slice())
-            .unwrap_or(&[])
+    pub fn current_release(&self) -> &Release {
+        &self.current_match().release
     }
 
-    /// Display string: "Artist — Album". Used in the overlay header.
+    /// Tracks of the disc in the drive: the current release's medium that
+    /// is this disc, not just its first.
+    pub fn current_tracks(&self) -> &[MbTrack] {
+        self.current_match().tracks()
+    }
+
+    /// Display string: "Artist — Album", with `(disc 2/3)` on a set. Used
+    /// in the overlay header.
     pub fn current_release_label(&self) -> String {
-        let r = self.current_release();
-        let artist = render_artist_credit(&r.artist_credit);
-        format!("{artist} — {}", r.title)
+        self.current_match().label()
+    }
+
+    /// Every match with the disc of its set chosen for it, for the CD view
+    /// to take back on close.
+    pub fn matches(&self) -> &[DiscMatch] {
+        &self.releases
+    }
+
+    /// Take the next (`forward`) or previous disc of the current set as
+    /// the one in the drive. Its tracks replace the list, all selected.
+    pub fn cycle_medium(&mut self, forward: bool) -> bool {
+        let idx = self.release_idx.min(self.releases.len().saturating_sub(1));
+        if !self.releases[idx].cycle_medium(forward) {
+            return false;
+        }
+        self.switch_release();
+        self.disarm_overwrite();
+        true
     }
 
     /// Number of tracks the user has selected for import.
@@ -303,6 +322,16 @@ impl ImportOverlay {
         out
     }
 
+    /// Open on the release at `idx` (the match the CD view shows). Out of
+    /// range is ignored.
+    pub fn select_release(&mut self, idx: usize) {
+        if idx < self.releases.len() && idx != self.release_idx {
+            self.release_idx = idx;
+            self.switch_release();
+            self.disarm_overwrite();
+        }
+    }
+
     fn switch_release(&mut self) {
         self.track_cursor = 0;
         self.reset_selection_for_current_release();
@@ -403,6 +432,7 @@ mod tests {
                 position: Some(1),
                 format: Some("CD".into()),
                 track_count: Some(n_tracks),
+                discs: vec![],
                 tracks: (1..=n_tracks)
                     .map(|i| MbTrack {
                         id: format!("trk-{title}-{i}"),
@@ -426,13 +456,21 @@ mod tests {
         }
     }
 
+    fn overlay(releases: Vec<Release>, fidelity: RipFidelity, eject: bool) -> ImportOverlay {
+        let matches = releases
+            .into_iter()
+            .map(|r| DiscMatch::new(r, "discid", 3))
+            .collect();
+        ImportOverlay::new(drive(), toc(), "discid".into(), matches, fidelity, eject)
+            .expect("at least one release")
+    }
+
     fn open() -> ImportOverlay {
-        ImportOverlay::new(
-            drive(),
-            toc(),
-            "discid".into(),
-            release("Primary", "Artist", 3),
-            vec![release("Alt One", "Artist", 4)],
+        overlay(
+            vec![
+                release("Primary", "Artist", 3),
+                release("Alt One", "Artist", 4),
+            ],
             RipFidelity::Mp3V0,
             true,
         )
@@ -487,15 +525,7 @@ mod tests {
         let mut rel = release("Compilation", "Various", 2);
         rel.media[0].tracks[1].position = None;
 
-        let mut o = ImportOverlay::new(
-            drive(),
-            toc(),
-            "discid".into(),
-            rel,
-            vec![],
-            RipFidelity::Mp3V0,
-            true,
-        );
+        let mut o = overlay(vec![rel], RipFidelity::Mp3V0, true);
         // Both tracks should be selected by default — including the one
         // with no MB position.
         assert_eq!(o.selected_count(), 2);
@@ -541,6 +571,40 @@ mod tests {
     }
 
     #[test]
+    fn a_set_opens_on_the_disc_in_the_drive_and_d_switches_disc() {
+        // Disc 1 has 2 tracks, disc 2 (the one in the drive) has 4.
+        let mut set = release("Set", "Artist", 2);
+        let mut disc2 = release("Set", "Artist", 4).media.remove(0);
+        disc2.position = Some(2);
+        disc2.discs = vec![zytunes::musicbrainz::MbDisc {
+            id: "discid".into(),
+        }];
+        set.media.push(disc2);
+
+        let mut o = overlay(vec![set], RipFidelity::Flac, true);
+        assert_eq!(o.current_tracks().len(), 4);
+        assert_eq!(o.selected_track_positions(), [1, 2, 3, 4]);
+        assert!(o.current_release_label().ends_with("(disc 2/2)"));
+
+        o.cursor_down();
+        o.conflict_count = 3;
+        o.overwrite_armed = true;
+        assert!(o.cycle_medium(true));
+        assert_eq!(o.current_tracks().len(), 2);
+        assert_eq!(o.selected_track_positions(), [1, 2], "the new disc, all on");
+        assert_eq!(o.track_cursor, 0);
+        assert!(!o.overwrite_armed, "other files, so confirm again");
+        assert_eq!(o.matches()[0].medium, 0, "the choice goes back to the view");
+    }
+
+    #[test]
+    fn a_single_disc_release_has_no_disc_to_switch_to() {
+        let mut o = open();
+        assert!(!o.cycle_medium(true));
+        assert_eq!(o.current_release_label(), "Artist — Primary");
+    }
+
+    #[test]
     fn release_picker_wraps_in_both_directions() {
         let mut o = open();
         o.next_release(); // 0 → 1
@@ -553,15 +617,7 @@ mod tests {
 
     #[test]
     fn release_picker_no_op_with_single_release() {
-        let mut o = ImportOverlay::new(
-            drive(),
-            toc(),
-            "d".into(),
-            release("Only", "Artist", 2),
-            vec![],
-            RipFidelity::Flac,
-            false,
-        );
+        let mut o = overlay(vec![release("Only", "Artist", 2)], RipFidelity::Flac, false);
         o.next_release();
         assert_eq!(o.release_idx, 0);
         o.prev_release();
@@ -585,12 +641,8 @@ mod tests {
 
     #[test]
     fn fidelity_defaults_to_passed_in_value() {
-        let o = ImportOverlay::new(
-            drive(),
-            toc(),
-            "d".into(),
-            release("Primary", "Artist", 1),
-            vec![],
+        let o = overlay(
+            vec![release("Primary", "Artist", 1)],
             RipFidelity::Flac,
             true,
         );

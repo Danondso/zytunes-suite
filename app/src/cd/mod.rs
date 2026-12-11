@@ -6,7 +6,9 @@
 //! - [`drive`] — platform-specific CD-drive enumeration and TOC reading.
 //!   macOS uses DiskArbitration + IOKit; Linux uses `/dev/sr*` ioctls;
 //!   other platforms return empty.
-//! - [`rip`] — ffmpeg shell-out for actually pulling audio off the disc.
+//! - [`read`] — one track's raw PCM off the disc, exactly as long as the
+//!   TOC says (the Linux rip and CD playback read through it).
+//! - [`rip`] — ffmpeg shell-out for encoding a track into the library.
 //!
 //! Phase 0 establishes the data plumbing and tests. Phases 1–3 wire it into
 //! the TUI, the background worker, and the import overlay.
@@ -14,6 +16,7 @@
 pub mod discid;
 pub mod drive;
 pub mod metadata;
+pub mod read;
 pub mod rip;
 
 pub use discid::{compute_disc_id, DiscToc, TocTrack};

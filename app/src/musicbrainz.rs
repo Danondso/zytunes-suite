@@ -12,6 +12,16 @@
 //! configured `musicbrainz_user_agent`. Mirrors (non-canonical `base_url`)
 //! bypass both: by convention they have no rate limit and no UA requirement.
 //!
+//! ## Retries
+//!
+//! A request that fails in a way that may pass (429, 502, 503, 504, a
+//! timeout, a refused or dropped connection) is tried up to three times,
+//! waiting 1 s then 2 s, or the server's `Retry-After` (capped at 10 s).
+//! The public host answers 503 when rate-limited or busy; a self-hosted
+//! mirror answers 503 for searches while its search service is down or
+//! reindexing, and can time out on a cold cache. A 404 or other 4xx is
+//! final. Exhausted retries are [`MbError::GaveUp`], naming the last error.
+//!
 //! ## OAuth
 //!
 //! All read endpoints (disc lookup, recording/release search, entity
@@ -43,6 +53,10 @@ pub enum MbError {
     MissingUserAgent,
     /// Resource (disc, recording, release) not found.
     NotFound,
+    /// Every attempt at a request failed in a way that could have been
+    /// transient (a 429/502/503/504, a timeout, a refused or dropped
+    /// connection); `last` is the final attempt's error.
+    GaveUp { attempts: u32, last: Box<MbError> },
 }
 
 impl std::fmt::Display for MbError {
@@ -56,6 +70,9 @@ impl std::fmt::Display for MbError {
                 "musicbrainz_user_agent must be set in config to query the public MusicBrainz host"
             ),
             MbError::NotFound => write!(f, "not found in MusicBrainz"),
+            MbError::GaveUp { attempts, last } => {
+                write!(f, "{last} (gave up after {attempts} attempts)")
+            }
         }
     }
 }
@@ -69,6 +86,128 @@ pub struct MusicBrainzClient {
     user_agent: Option<String>,
     auth_token: Option<String>,
     last_call: Mutex<Option<Instant>>,
+    retry: RetryPolicy,
+}
+
+/// How a request that failed in a way that may pass is retried: a 429,
+/// 502, 503 or 504, a timeout, a refused or dropped connection. The
+/// public host answers 503 when rate-limited or busy, and a self-hosted
+/// mirror answers 503 for searches while its search service is down or
+/// reindexing, and can be slow on a cold cache.
+#[derive(Debug, Clone, Copy)]
+struct RetryPolicy {
+    /// Tries in all, the first included.
+    attempts: u32,
+    /// Wait before the first retry; doubles for each one after.
+    backoff: Duration,
+    /// Cap on any wait, a server's `Retry-After` included.
+    max_wait: Duration,
+}
+
+const DEFAULT_RETRY: RetryPolicy = RetryPolicy {
+    attempts: 3,
+    backoff: Duration::from_secs(1),
+    max_wait: Duration::from_secs(10),
+};
+
+/// What one attempt at a request produced.
+enum Attempt {
+    Body(String),
+    /// Failed in a way that may pass; `after` is the server's
+    /// `Retry-After`, when it sent one.
+    Retry {
+        error: MbError,
+        after: Option<Duration>,
+    },
+    /// Failed in a way retrying cannot fix (404, 400, a bad URL).
+    Fail(MbError),
+}
+
+/// Run `attempt` until it produces a body, fails for good, or runs out of
+/// tries, sleeping (through `sleep`) between tries.
+fn with_retries(
+    policy: RetryPolicy,
+    mut attempt: impl FnMut() -> Attempt,
+    mut sleep: impl FnMut(Duration),
+) -> Result<String, MbError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match attempt() {
+            Attempt::Body(body) => return Ok(body),
+            Attempt::Fail(error) => return Err(error),
+            Attempt::Retry { error, after } => {
+                if tries >= policy.attempts {
+                    return Err(if tries > 1 {
+                        MbError::GaveUp {
+                            attempts: tries,
+                            last: Box::new(error),
+                        }
+                    } else {
+                        error
+                    });
+                }
+                let backoff = policy.backoff.saturating_mul(1 << (tries - 1));
+                sleep(after.unwrap_or(backoff).min(policy.max_wait));
+            }
+        }
+    }
+}
+
+/// A `Retry-After` given in seconds. The HTTP-date form is ignored (the
+/// backoff applies instead).
+fn retry_after(resp: &ureq::Response) -> Option<Duration> {
+    resp.header("Retry-After")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// Sort one request's outcome into a body, a retry, or a final failure.
+fn classify(result: Result<ureq::Response, ureq::Error>) -> Attempt {
+    match result {
+        Ok(resp) => match resp.into_string() {
+            Ok(body) => Attempt::Body(body),
+            // The connection dropped mid-body.
+            Err(e) => Attempt::Retry {
+                error: MbError::Transport(format!("reading the response: {e}")),
+                after: None,
+            },
+        },
+        Err(ureq::Error::Status(404, _)) => Attempt::Fail(MbError::NotFound),
+        Err(ureq::Error::Status(status, resp)) => {
+            let after = retry_after(&resp);
+            let error = MbError::Http {
+                status,
+                body: resp.into_string().unwrap_or_default(),
+            };
+            if matches!(status, 429 | 502 | 503 | 504) {
+                Attempt::Retry { error, after }
+            } else {
+                Attempt::Fail(error)
+            }
+        }
+        Err(ureq::Error::Transport(t)) => {
+            use ureq::ErrorKind::*;
+            let config_error = matches!(
+                t.kind(),
+                InvalidUrl
+                    | UnknownScheme
+                    | InsecureRequestHttpsOnly
+                    | TooManyRedirects
+                    | InvalidProxyUrl
+                    | ProxyUnauthorized
+            );
+            let error = MbError::Transport(t.to_string());
+            if config_error {
+                Attempt::Fail(error)
+            } else {
+                // Timeouts, refused or reset connections, DNS hiccups.
+                Attempt::Retry { error, after: None }
+            }
+        }
+    }
 }
 
 impl MusicBrainzClient {
@@ -79,6 +218,7 @@ impl MusicBrainzClient {
             user_agent,
             auth_token: None,
             last_call: Mutex::new(None),
+            retry: DEFAULT_RETRY,
         }
     }
 
@@ -90,6 +230,14 @@ impl MusicBrainzClient {
             url.pop();
         }
         self.base_url = url;
+        self
+    }
+
+    /// Retry without waiting, for tests that drive a local server.
+    #[cfg(test)]
+    fn with_instant_retries(mut self) -> Self {
+        self.retry.backoff = Duration::ZERO;
+        self.retry.max_wait = Duration::ZERO;
         self
     }
 
@@ -160,36 +308,33 @@ impl MusicBrainzClient {
     }
 
     fn get_json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, MbError> {
-        // 10s total timeout — a hung MB host (or a wedged local mirror)
-        // must not block the background worker indefinitely. The worker
-        // thread is shared with CD detection, so an indefinite hang
-        // halts all subsequent `DetectCd` commands until the user
-        // restarts the TUI.
+        // 10s timeout per attempt — a hung MB host (or a wedged local
+        // mirror) must not block the background worker indefinitely. The
+        // worker thread is shared with CD detection, so an indefinite hang
+        // halts all subsequent `DetectCd` commands until the user restarts
+        // the TUI. With retries the worst case is three attempts plus the
+        // waits between them: ~33 s.
         const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
         let ua = self.resolve_user_agent()?;
-        self.throttle();
-        let mut req = ureq::get(url)
-            .timeout(REQUEST_TIMEOUT)
-            .set("User-Agent", &ua)
-            .set("Accept", "application/json");
-        if let Some(token) = &self.auth_token {
-            req = req.set("Authorization", &format!("Bearer {token}"));
-        }
-        match req.call() {
-            Ok(resp) => {
-                let body = resp
-                    .into_string()
-                    .map_err(|e| MbError::Transport(e.to_string()))?;
-                parse_json(&body)
-            }
-            Err(ureq::Error::Status(404, _)) => Err(MbError::NotFound),
-            Err(ureq::Error::Status(status, resp)) => {
-                let body = resp.into_string().unwrap_or_default();
-                Err(MbError::Http { status, body })
-            }
-            Err(e) => Err(MbError::Transport(e.to_string())),
-        }
+        let body = with_retries(
+            self.retry,
+            || {
+                // Every attempt counts against the public host's rate
+                // limit, retries included.
+                self.throttle();
+                let mut req = ureq::get(url)
+                    .timeout(REQUEST_TIMEOUT)
+                    .set("User-Agent", &ua)
+                    .set("Accept", "application/json");
+                if let Some(token) = &self.auth_token {
+                    req = req.set("Authorization", &format!("Bearer {token}"));
+                }
+                classify(req.call())
+            },
+            std::thread::sleep,
+        )?;
+        parse_json(&body)
     }
 
     /// Look up a disc by its MusicBrainz disc ID.
@@ -250,11 +395,13 @@ impl MusicBrainzClient {
         // belt-and-suspenders style.
         let artist = artist.trim();
         let album = album.trim();
-        let query = format!(
-            "release:\"{}\" AND artist:\"{}\"",
-            lucene_escape(album),
-            lucene_escape(artist),
-        );
+        // A blank field is left out: an empty phrase matches nothing.
+        let query = [("release", album), ("artist", artist)]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(field, v)| format!("{field}:\"{}\"", lucene_escape(v)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
         format!(
             "{}/release/?query={}&limit={}&fmt=json",
             self.base_url,
@@ -267,14 +414,20 @@ impl MusicBrainzClient {
     ///
     /// Includes the same `inc` set as `lookup_disc` so callers get track
     /// listings, artist credits, release groups, per-recording ISRCs, and
-    /// label info in one round trip.
+    /// label info in one round trip, plus `discids`: a release found by
+    /// search names the disc IDs on each medium, so the CD view can tell
+    /// which disc of a set is in the drive ([`Release::medium_for_disc`]).
     pub fn lookup_release_full(&self, mbid: &str) -> Result<Release, MbError> {
-        let url = format!(
-            "{}/release/{}?inc=recordings+artist-credits+release-groups+isrcs+labels+genres&fmt=json",
+        self.get_json(&self.lookup_release_url(mbid))
+    }
+
+    /// The URL [`Self::lookup_release_full`] requests.
+    pub fn lookup_release_url(&self, mbid: &str) -> String {
+        format!(
+            "{}/release/{}?inc=recordings+artist-credits+release-groups+isrcs+labels+genres+discids&fmt=json",
             self.base_url,
             url_encode(mbid),
-        );
-        self.get_json(&url)
+        )
     }
 
     /// Look up a recording by MBID, including the releases it appears on
@@ -535,8 +688,50 @@ pub struct Medium {
     pub format: Option<String>,
     #[serde(default, rename = "track-count")]
     pub track_count: Option<u32>,
+    /// Disc IDs MusicBrainz has for this medium. A `/discid` lookup always
+    /// lists them; a release lookup does with `inc=discids`.
+    #[serde(default)]
+    pub discs: Vec<MbDisc>,
     #[serde(default)]
     pub tracks: Vec<Track>,
+}
+
+/// One disc ID attached to a [`Medium`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MbDisc {
+    pub id: String,
+}
+
+impl Release {
+    /// Index into `media` of the medium that is the CD in the drive.
+    ///
+    /// A disc lookup answers with the whole release, every disc of a set
+    /// included, so taking the first medium put disc 1's tracks on disc 2.
+    /// In order of trust:
+    ///
+    /// 1. the medium MusicBrainz lists `disc_id` under;
+    /// 2. the only medium with `toc_tracks` tracks (a release found by
+    ///    search, where the disc's ID was never submitted);
+    /// 3. the first medium with tracks.
+    ///
+    /// A medium without a track listing (a DVD in a CD+DVD set) is never
+    /// picked. `None` when no medium has tracks.
+    pub fn medium_for_disc(&self, disc_id: &str, toc_tracks: usize) -> Option<usize> {
+        let audio = || {
+            self.media
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.tracks.is_empty())
+        };
+        if let Some((i, _)) = audio().find(|(_, m)| m.discs.iter().any(|d| d.id == disc_id)) {
+            return Some(i);
+        }
+        let mut same_count = audio().filter(|(_, m)| m.tracks.len() == toc_tracks);
+        if let (Some((i, _)), None) = (same_count.next(), same_count.next()) {
+            return Some(i);
+        }
+        audio().next().map(|(i, _)| i)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -708,6 +903,203 @@ fn has_featuring_join(credit: &ArtistCredit) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- Retries --
+
+    const QUICK: RetryPolicy = RetryPolicy {
+        attempts: 3,
+        backoff: Duration::from_secs(1),
+        max_wait: Duration::from_secs(10),
+    };
+
+    fn http(status: u16) -> MbError {
+        MbError::Http {
+            status,
+            body: String::new(),
+        }
+    }
+
+    /// Run `with_retries` over scripted attempts; returns the result and
+    /// the waits it asked for.
+    fn run(mut script: Vec<Attempt>) -> (Result<String, MbError>, Vec<Duration>) {
+        script.reverse();
+        let mut waits = Vec::new();
+        let result = with_retries(
+            QUICK,
+            || script.pop().expect("an attempt"),
+            |d| waits.push(d),
+        );
+        (result, waits)
+    }
+
+    #[test]
+    fn a_busy_server_is_retried_until_it_answers() {
+        let (result, waits) = run(vec![
+            Attempt::Retry {
+                error: http(503),
+                after: None,
+            },
+            Attempt::Body("ok".into()),
+        ]);
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(waits, [Duration::from_secs(1)]);
+    }
+
+    #[test]
+    fn retries_back_off_then_give_up_naming_the_last_error() {
+        let (result, waits) = run(vec![
+            Attempt::Retry {
+                error: http(503),
+                after: None,
+            },
+            Attempt::Retry {
+                error: MbError::Transport("timed out".into()),
+                after: None,
+            },
+            Attempt::Retry {
+                error: http(502),
+                after: None,
+            },
+        ]);
+        assert_eq!(waits, [Duration::from_secs(1), Duration::from_secs(2)]);
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, MbError::GaveUp { attempts: 3, last } if matches!(**last, MbError::Http { status: 502, .. })),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "HTTP 502:  (gave up after 3 attempts)");
+    }
+
+    #[test]
+    fn retry_after_is_honoured_up_to_the_cap() {
+        let (_, waits) = run(vec![
+            Attempt::Retry {
+                error: http(503),
+                after: Some(Duration::from_secs(4)),
+            },
+            Attempt::Retry {
+                error: http(503),
+                after: Some(Duration::from_secs(120)),
+            },
+            Attempt::Body("ok".into()),
+        ]);
+        assert_eq!(waits, [Duration::from_secs(4), Duration::from_secs(10)]);
+    }
+
+    #[test]
+    fn a_final_failure_is_not_retried() {
+        let (result, waits) = run(vec![Attempt::Fail(MbError::NotFound)]);
+        assert!(matches!(result, Err(MbError::NotFound)));
+        assert!(waits.is_empty());
+    }
+
+    fn response(raw: &str) -> ureq::Response {
+        raw.parse().expect("a raw HTTP response")
+    }
+
+    #[test]
+    fn classify_retries_busy_statuses_and_fails_the_rest() {
+        let busy = response("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3\r\n\r\nbusy");
+        match classify(Err(ureq::Error::Status(503, busy))) {
+            Attempt::Retry { error, after } => {
+                assert!(matches!(error, MbError::Http { status: 503, .. }));
+                assert_eq!(after, Some(Duration::from_secs(3)));
+            }
+            _ => panic!("503 is retried"),
+        }
+        let bad = response("HTTP/1.1 400 Bad Request\r\n\r\nbad query");
+        assert!(matches!(
+            classify(Err(ureq::Error::Status(400, bad))),
+            Attempt::Fail(MbError::Http { status: 400, .. })
+        ));
+        let missing = response("HTTP/1.1 404 Not Found\r\n\r\n");
+        assert!(matches!(
+            classify(Err(ureq::Error::Status(404, missing))),
+            Attempt::Fail(MbError::NotFound)
+        ));
+    }
+
+    /// A one-request-per-connection HTTP server on localhost answering
+    /// with `statuses` in turn (200 carries a disc lookup body).
+    fn serve(statuses: Vec<u16>) -> (String, std::thread::JoinHandle<usize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/ws/2", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut served = 0;
+            for status in statuses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = if status == 200 {
+                    r#"{"id":"d1","releases":[]}"#
+                } else {
+                    "busy"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                served += 1;
+            }
+            served
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn a_mirror_answering_503_then_200_is_retried_end_to_end() {
+        let (base, server) = serve(vec![503, 503, 200]);
+        let client = MusicBrainzClient::new(None)
+            .with_base_url(base)
+            .with_instant_retries();
+        let resp = client.lookup_disc("d1").expect("third attempt answers");
+        assert_eq!(resp.id, "d1");
+        assert_eq!(server.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_mirror_that_stays_busy_gives_up_after_three_attempts() {
+        let (base, server) = serve(vec![503, 503, 503]);
+        let client = MusicBrainzClient::new(None)
+            .with_base_url(base)
+            .with_instant_retries();
+        let err = client.lookup_disc("d1").unwrap_err();
+        assert!(
+            matches!(err, MbError::GaveUp { attempts: 3, .. }),
+            "{err:?}"
+        );
+        assert_eq!(server.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_mirror_that_is_down_is_retried_then_reported() {
+        // Bind, then free a port so nothing listens on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let client = MusicBrainzClient::new(None)
+            .with_base_url(format!("http://127.0.0.1:{port}/ws/2"))
+            .with_instant_retries();
+        let err = client.lookup_disc("d1").unwrap_err();
+        assert!(
+            matches!(&err, MbError::GaveUp { attempts: 3, last } if matches!(**last, MbError::Transport(_))),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_disc_is_not_retried() {
+        let (base, server) = serve(vec![404]);
+        let client = MusicBrainzClient::new(None)
+            .with_base_url(base)
+            .with_instant_retries();
+        assert!(matches!(client.lookup_disc("d1"), Err(MbError::NotFound)));
+        assert_eq!(server.join().unwrap(), 1, "one request only");
+    }
 
     #[test]
     fn canonical_host_detection() {
@@ -1180,6 +1572,39 @@ mod tests {
     }
 
     #[test]
+    fn search_releases_url_leaves_out_a_blank_field() {
+        // An empty phrase (`artist:""`) matches nothing, so a search by
+        // album title alone (a disc whose artist the user doesn't know)
+        // found nothing at all.
+        let c = MusicBrainzClient::new(Some("ua".into())).with_base_url("http://mb");
+        let query = |artist: &str, album: &str| {
+            let url = c.search_releases_url(artist, album, 5);
+            let q = url
+                .split("query=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            q.replace("%3A", ":")
+                .replace("%22", "\"")
+                .replace("%20", " ")
+                .replace('+', " ")
+        };
+        for (artist, album, want) in [
+            (
+                "311",
+                "Grassroots",
+                "release:\"Grassroots\" AND artist:\"311\"",
+            ),
+            ("", "Grassroots", "release:\"Grassroots\""),
+            ("311", "  ", "artist:\"311\""),
+        ] {
+            assert_eq!(query(artist, album), want, "{artist:?} / {album:?}");
+        }
+    }
+
+    #[test]
     fn various_artists_fallback_skips_blank_album_and_existing_va() {
         assert!(should_retry_various_artists(
             "Jim Sturgess feat. T.V. Carpio",
@@ -1390,5 +1815,142 @@ mod tests {
         let s = format!("{err}");
         assert!(s.contains("musicbrainz_user_agent"));
         assert!(s.contains("config"));
+    }
+
+    /// A two-disc set as `/discid` answers it: every medium, each with its
+    /// tracks and the disc IDs MusicBrainz has for it.
+    #[test]
+    fn disc_lookup_keeps_each_mediums_disc_ids() {
+        let body = r#"{
+            "id": "disc-two",
+            "releases": [{
+                "id": "rel-set",
+                "title": "Set",
+                "media": [
+                    {"position": 1, "format": "CD", "track-count": 1,
+                     "discs": [{"id": "disc-one", "sectors": 1000}],
+                     "tracks": [{"id": "a", "number": "1", "position": 1, "title": "One"}]},
+                    {"position": 2, "format": "CD", "track-count": 1,
+                     "discs": [{"id": "disc-two-alt"}, {"id": "disc-two"}],
+                     "tracks": [{"id": "b", "number": "1", "position": 1, "title": "Two"}]}
+                ]
+            }]
+        }"#;
+        let parsed: DiscLookupResponse = parse_json(body).unwrap();
+        let media = &parsed.releases[0].media;
+        let ids: Vec<Vec<&str>> = media
+            .iter()
+            .map(|m| m.discs.iter().map(|d| d.id.as_str()).collect())
+            .collect();
+        assert_eq!(ids, [vec!["disc-one"], vec!["disc-two-alt", "disc-two"]]);
+    }
+
+    #[test]
+    fn full_release_lookup_asks_for_disc_ids() {
+        // A release found by search has to name its discs too, or the disc
+        // in the drive can only be told apart by its track count.
+        let client = MusicBrainzClient::new(None).with_base_url("http://mb.test/ws/2");
+        let url = client.lookup_release_url("rel-1");
+        assert!(
+            url.starts_with("http://mb.test/ws/2/release/rel-1?"),
+            "{url}"
+        );
+        let inc = url
+            .split("inc=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .unwrap_or_default();
+        assert!(inc.split('+').any(|i| i == "discids"), "{url}");
+    }
+
+    fn medium(position: u32, tracks: u32, disc_ids: &[&str]) -> Medium {
+        Medium {
+            position: Some(position),
+            format: Some("CD".into()),
+            track_count: Some(tracks),
+            discs: disc_ids
+                .iter()
+                .map(|id| MbDisc { id: (*id).into() })
+                .collect(),
+            tracks: (1..=tracks)
+                .map(|i| Track {
+                    id: format!("m{position}t{i}"),
+                    number: i.to_string(),
+                    position: Some(i),
+                    title: format!("{position}-{i}"),
+                    length: None,
+                    recording: None,
+                    artist_credit: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    fn release_of(media: Vec<Medium>) -> Release {
+        let mut r: Release = parse_json(r#"{"id": "r", "title": "T"}"#).unwrap();
+        r.media = media;
+        r
+    }
+
+    #[test]
+    fn medium_for_disc_picks_the_disc_in_the_drive() {
+        /// (name, the release's media, disc ID in the drive, TOC track
+        /// count, the medium expected).
+        struct Case(
+            &'static str,
+            Vec<Medium>,
+            &'static str,
+            usize,
+            Option<usize>,
+        );
+        let cases = vec![
+            Case(
+                "disc ID listed under disc 2",
+                vec![medium(1, 10, &["d1"]), medium(2, 10, &["d2"])],
+                "d2",
+                10,
+                Some(1),
+            ),
+            Case(
+                "disc ID wins over a track count that fits disc 1 better",
+                vec![medium(1, 12, &["d1"]), medium(2, 9, &["d2"])],
+                "d2",
+                12,
+                Some(1),
+            ),
+            Case(
+                "unknown disc ID: the only disc with the TOC's track count",
+                vec![medium(1, 10, &[]), medium(2, 12, &[])],
+                "zz",
+                12,
+                Some(1),
+            ),
+            Case(
+                "unknown disc ID, counts tie: the first disc with tracks",
+                vec![medium(1, 10, &[]), medium(2, 10, &[])],
+                "zz",
+                10,
+                Some(0),
+            ),
+            Case(
+                "a medium without tracks is never the disc",
+                vec![
+                    {
+                        let mut dvd = medium(1, 0, &["d1"]);
+                        dvd.track_count = Some(5);
+                        dvd
+                    },
+                    medium(2, 5, &[]),
+                ],
+                "d1",
+                5,
+                Some(1),
+            ),
+            Case("no media at all", vec![], "d1", 5, None),
+        ];
+        for Case(name, media, disc_id, tracks, want) in cases {
+            let got = release_of(media).medium_for_disc(disc_id, tracks);
+            assert_eq!(got, want, "{name}");
+        }
     }
 }

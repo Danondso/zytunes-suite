@@ -226,6 +226,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use zytunes::cd::discid::{compute_disc_id, DiscToc};
 use zytunes::cd::drive::{enumerate_drives, read_disc_toc, CdDrive, DriveError};
@@ -301,22 +302,30 @@ pub enum BgCommand {
     DetectCd {
         mb_base_url: Option<String>,
         mb_user_agent: Option<String>,
+        /// Ask MusicBrainz again even when the disc's answer is cached
+        /// (`R` on the CD view).
+        relookup: bool,
     },
     /// Rip the selected tracks from `drive_path` to `dest_dir`, applying
     /// MB metadata via lofty, optionally ejecting on completion. Progress
     /// is reported per-track (not per-byte) — a single track produces one
     /// "started" and one "done" event.
     ///
-    /// Cancellation: the TUI sends [`BgCommand::CancelRip`] which trips
-    /// an `AtomicBool`; the worker checks it between tracks and
-    /// `rip_track_cancellable` checks it while ffmpeg is running.
+    /// Cancellation: the request carries its own cancel flag, which the TUI
+    /// sets directly. A cancel *command* could not work: the worker runs
+    /// the whole rip inside this one command, so a command sent mid-rip
+    /// sat unread until the rip had finished. The worker checks the flag
+    /// between tracks and `rip_track_cancellable` while a track rips.
     ///
     /// Boxed because the payload is ~384 bytes (full MB release with
     /// nested track list); `BgCommand` is otherwise <100 bytes — clippy's
     /// `large_enum_variant` fires otherwise.
     RipAndImport(Box<RipAndImportRequest>),
-    /// Cancel the active rip. No-op if no rip is in flight.
-    CancelRip,
+    /// Eject the disc in `drive_path`. Answered with
+    /// [`BgEvent::CdEjected`].
+    EjectCd {
+        drive_path: PathBuf,
+    },
     /// Search MusicBrainz for releases matching `artist` + `album`. Result
     /// is delivered as [`BgEvent::MbSearchResults`]. MB connection params
     /// arrive on the command for the same reason as `DetectCd`.
@@ -497,6 +506,10 @@ pub struct RipAndImportRequest {
     pub drive: CdDrive,
     pub toc: DiscToc,
     pub release: zytunes::musicbrainz::Release,
+    /// Index into `release.media` of the medium that is the disc in the
+    /// drive: its tracks are the ones ripped and tagged, and its position
+    /// is the disc number.
+    pub medium: usize,
     pub track_positions: Vec<u32>,
     pub fidelity: RipFidelity,
     pub dest_dir: PathBuf,
@@ -505,6 +518,8 @@ pub struct RipAndImportRequest {
     /// track and embeds it as `ACOUSTID_FINGERPRINT`. ~1–15 s extra per
     /// track (capped at 120 s of audio decode).
     pub compute_acoustid_fingerprint: bool,
+    /// Set by the TUI to cancel this rip (see [`BgCommand::RipAndImport`]).
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// A single item to sync (resolved to a file path).
@@ -616,6 +631,8 @@ pub enum BgEvent {
     },
     /// Outcome of a [`BgCommand::DetectCd`].
     CdStatus(CdStatusEvent),
+    /// Outcome of a [`BgCommand::EjectCd`].
+    CdEjected(Result<(), String>),
     /// Per-track lifecycle event for an active rip. Emitted at start of
     /// each track, on completion (success or failure), and once at the
     /// end with the aggregate totals.
@@ -757,24 +774,24 @@ pub enum BgEvent {
 #[derive(Debug, Clone)]
 pub enum RipEvent {
     /// A track is starting. `current` is 1-indexed within the selected
-    /// set; `total` is the total selected. `track_length_ms` is the MB-
-    /// reported duration if known — used by the TUI to render `N:NN / N:NN`
-    /// + percent against the per-track progress events.
+    /// set; `total` is the total selected. The TUI measures progress
+    /// against the track's TOC length.
     Started {
+        /// Disc track number (TOC / MB position) this event is about.
+        position: u32,
         current: usize,
         total: usize,
-        track_title: String,
-        track_length_ms: Option<u64>,
     },
     /// Per-track progress update. `elapsed_ms` comes from ffmpeg's
     /// `-progress pipe:1` stream (`out_time_us` ÷ 1000). Roughly every
-    /// ~100 ms while the rip is running.
+    /// ~100 ms while the rip is running. Applies to the track of the last
+    /// `Started`.
     Progress { elapsed_ms: u64 },
-    /// A track finished. `error` is `Some` on failure (ffmpeg, tagging,
-    /// or file move).
+    /// A track finished, failed, or was cancelled mid-rip.
     TrackDone {
+        position: u32,
         track_title: String,
-        error: Option<String>,
+        result: RipTrackResult,
     },
     /// All tracks in the request have been processed. `ejected` reflects
     /// whether the auto-eject actually ran (best-effort).
@@ -786,6 +803,17 @@ pub enum RipEvent {
     },
 }
 
+/// How one track of a rip ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RipTrackResult {
+    /// The file is in the library (tagging problems are logged, not failures).
+    Ripped,
+    /// ffmpeg, tagging, or the move into the library failed.
+    Failed(String),
+    /// The user cancelled while this track was ripping.
+    Cancelled,
+}
+
 /// The full state machine the TUI cares about for CD detection — populated
 /// from one `DetectCd` round-trip and sufficient to render the status line
 /// without follow-up queries.
@@ -794,7 +822,17 @@ pub enum CdStatusEvent {
     /// No optical drive present (libdiscid returned an empty default device).
     NoDrive,
     /// Optical drive present but empty (or unreadable media).
-    NoMedia { drive: CdDrive },
+    NoMedia,
+    /// TOC read; the MusicBrainz lookup for it is under way. Sent ahead of
+    /// the `Identified` / `UnknownDisc` that settles the same disc, so the
+    /// TUI can show the disc (track count, TOC lengths) before the network
+    /// answers. Only sent for a disc the worker has not looked up yet: a
+    /// disc already answered for skips straight to the cached result.
+    Reading {
+        drive: CdDrive,
+        toc: DiscToc,
+        mb_disc_id: String,
+    },
     /// TOC read but MusicBrainz could not (or refused to) identify the disc.
     /// `reason` is short and human-readable so the status line can render
     /// it directly.
@@ -839,10 +877,9 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
         // two strings we actually need (artist, album).
         let art_cache = zytunes::art_cache::ArtCache::default_location();
 
-        // Shared cancel flag for `RipAndImport`. Tripped by `CancelRip`,
-        // cleared at the start of each new rip. Lives outside the rip
-        // dispatch arm so it survives across cmd_rx.recv() turns.
-        let rip_cancel = Arc::new(AtomicBool::new(false));
+        // The settled MusicBrainz answer for the disc in the drive, so the
+        // 5 s `DetectCd` poll re-reads only the TOC, not the network.
+        let mut disc_lookup_cache = DiscLookupCache::default();
 
         // Stem provisioning/separation run on detached threads (they take
         // minutes and the worker must stay free for Connect/sync).
@@ -1991,16 +2028,26 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                 BgCommand::DetectCd {
                     mb_base_url,
                     mb_user_agent,
+                    relookup,
                 } => {
-                    let event = detect_cd(mb_base_url, mb_user_agent);
-                    let _ = event_tx.send(BgEvent::CdStatus(event));
+                    if relookup {
+                        disc_lookup_cache.clear();
+                    }
+                    detect_cd(
+                        mb_base_url,
+                        mb_user_agent,
+                        &mut disc_lookup_cache,
+                        &|event| {
+                            let _ = event_tx.send(BgEvent::CdStatus(event));
+                        },
+                    );
                 }
                 BgCommand::RipAndImport(req) => {
-                    rip_cancel.store(false, Ordering::SeqCst);
-                    run_rip_and_import(*req, &event_tx, &rip_cancel);
+                    let cancel = Arc::clone(&req.cancel);
+                    run_rip_and_import(*req, &event_tx, &cancel);
                 }
-                BgCommand::CancelRip => {
-                    rip_cancel.store(true, Ordering::SeqCst);
+                BgCommand::EjectCd { drive_path } => {
+                    let _ = event_tx.send(BgEvent::CdEjected(eject_drive(&drive_path)));
                 }
                 BgCommand::ProvisionStemEngine {
                     gen,
@@ -2595,12 +2642,12 @@ fn run_rip_and_import(
 
     // Build a quick lookup from track position → MB Track so we can pull
     // the title (for events) and metadata (for tagging) without re-scanning.
-    // ONLY scan the first medium with tracks, mirroring the overlay's
-    // `ImportOverlay::current_tracks` behaviour. Flattening across all
-    // media would cause multi-disc box sets to collide on position
-    // (disc 2 track 1 has `position = 1`, same as disc 1 track 1, and a
-    // BTreeMap overwrite would tag disc 1's rip with disc 2's metadata).
-    let active_medium = req.release.media.iter().find(|m| !m.tracks.is_empty());
+    // ONLY scan the medium that is the disc in the drive (`req.medium`, the
+    // one the overlay showed). Flattening across all media would cause
+    // multi-disc box sets to collide on position (disc 2 track 1 has
+    // `position = 1`, same as disc 1 track 1, and a BTreeMap overwrite
+    // would tag disc 1's rip with disc 2's metadata).
+    let active_medium = req.release.media.get(req.medium);
     let mb_tracks: std::collections::BTreeMap<u32, zytunes::musicbrainz::Track> = active_medium
         .map(|m| m.tracks.iter().cloned())
         .into_iter()
@@ -2626,8 +2673,9 @@ fn run_rip_and_import(
         let Some(mb_track) = mb_tracks.get(&position) else {
             failed += 1;
             let _ = event_tx.send(BgEvent::RipEvent(RipEvent::TrackDone {
+                position,
                 track_title: format!("track {position}"),
-                error: Some(format!(
+                result: RipTrackResult::Failed(format!(
                     "track {position} not present in MusicBrainz release"
                 )),
             }));
@@ -2635,15 +2683,15 @@ fn run_rip_and_import(
         };
 
         let _ = event_tx.send(BgEvent::RipEvent(RipEvent::Started {
+            position,
             current: idx + 1,
             total,
-            track_title: mb_track.title.clone(),
-            track_length_ms: mb_track.length.map(u64::from),
         }));
 
         let dest = ripped_track_destination(
             &req.dest_dir,
             &req.release,
+            active_medium,
             mb_track,
             position,
             req.fidelity.extension(),
@@ -2683,10 +2731,10 @@ fn run_rip_and_import(
         // - `Cancelled` doesn't increment anything; the `Complete
         //   { cancelled: true }` event tells the user why.
         // - `Failed` increments `failed`.
-        let error_for_event = match &outcome {
+        let result = match outcome {
             TrackOutcome::Ripped => {
                 ripped += 1;
-                None
+                RipTrackResult::Ripped
             }
             TrackOutcome::RippedUntagged { warning } => {
                 ripped += 1;
@@ -2694,18 +2742,19 @@ fn run_rip_and_import(
                     "[rip] {} — {warning}",
                     mb_track.title
                 )));
-                None
+                RipTrackResult::Ripped
             }
-            TrackOutcome::Cancelled => None,
+            TrackOutcome::Cancelled => RipTrackResult::Cancelled,
             TrackOutcome::Failed(e) => {
                 failed += 1;
-                Some(e.clone())
+                RipTrackResult::Failed(e)
             }
         };
 
         let _ = event_tx.send(BgEvent::RipEvent(RipEvent::TrackDone {
+            position,
             track_title: mb_track.title.clone(),
-            error: error_for_event,
+            result,
         }));
 
         if cancel.load(Ordering::SeqCst) {
@@ -2952,15 +3001,51 @@ fn run_single_track_rip<'a>(
     }
 }
 
+/// How long a failed MusicBrainz lookup (network error, missing user
+/// agent) is served from the cache before the next poll retries it.
+/// Definitive answers (a match, or "not in MusicBrainz") never expire
+/// while the same disc stays in the drive.
+const DISC_LOOKUP_RETRY: Duration = Duration::from_secs(60);
+
+/// The settled lookup for the disc in the drive. One entry: a different
+/// disc ID, an empty drive, or a missing drive replaces or clears it.
+#[derive(Default)]
+struct DiscLookupCache {
+    entry: Option<CachedDiscLookup>,
+}
+
+struct CachedDiscLookup {
+    mb_disc_id: String,
+    status: CdStatusEvent,
+    /// `Some` for a failed lookup: retried once this passes.
+    retry_at: Option<Instant>,
+}
+
+impl DiscLookupCache {
+    fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    fn get(&self, mb_disc_id: &str) -> Option<&CachedDiscLookup> {
+        self.entry.as_ref().filter(|e| e.mb_disc_id == mb_disc_id)
+    }
+}
+
 /// CD detection: enumerate optical drives, read the first one's TOC, and
-/// look up the disc on MusicBrainz. Extracted from the worker `match` arm
-/// for readability — note that it does real IO (libdiscid + network) so
-/// it's not unit-testable without dependency injection; coverage of the
-/// state-machine output lives in `App`-level tests that feed synthetic
-/// [`CdStatusEvent`] values.
-fn detect_cd(mb_base_url: Option<String>, mb_user_agent: Option<String>) -> CdStatusEvent {
+/// settle the disc against MusicBrainz ([`settle_disc`]). Reports through
+/// `emit`: one event for no drive / no disc / an unreadable TOC; for a
+/// disc, a [`CdStatusEvent::Reading`] (first sight only) and then the
+/// settled status.
+fn detect_cd(
+    mb_base_url: Option<String>,
+    mb_user_agent: Option<String>,
+    cache: &mut DiscLookupCache,
+    emit: &dyn Fn(CdStatusEvent),
+) {
     let Some(mut drive) = enumerate_drives().into_iter().next() else {
-        return CdStatusEvent::NoDrive;
+        cache.clear();
+        emit(CdStatusEvent::NoDrive);
+        return;
     };
 
     let toc = match read_disc_toc(&drive) {
@@ -2969,14 +3054,15 @@ fn detect_cd(mb_base_url: Option<String>, mb_user_agent: Option<String>) -> CdSt
             toc
         }
         Err(DriveError::NoMedia) => {
-            drive.media_present = Some(false);
-            return CdStatusEvent::NoMedia { drive };
+            cache.clear();
+            emit(CdStatusEvent::NoMedia);
+            return;
         }
         Err(e) => {
             // Treat IO and unsupported-platform errors as "unknown" so the
-            // status line carries the reason for the user; we still have a
-            // (possibly empty) TOC to display.
-            return CdStatusEvent::UnknownDisc {
+            // status line carries the reason for the user.
+            cache.clear();
+            emit(CdStatusEvent::UnknownDisc {
                 drive,
                 toc: DiscToc {
                     first_track: 0,
@@ -2986,57 +3072,81 @@ fn detect_cd(mb_base_url: Option<String>, mb_user_agent: Option<String>) -> CdSt
                 },
                 mb_disc_id: String::new(),
                 reason: e.to_string(),
-            };
+            });
+            return;
         }
     };
 
-    let mb_disc_id = compute_disc_id(&toc);
+    settle_disc(drive, toc, cache, emit, |mb_disc_id| {
+        let mut client = MusicBrainzClient::new(mb_user_agent);
+        if let Some(url) = mb_base_url {
+            client = client.with_base_url(url);
+        }
+        client.lookup_disc(mb_disc_id)
+    });
+}
 
-    let mut client = MusicBrainzClient::new(mb_user_agent);
-    if let Some(url) = mb_base_url {
-        client = client.with_base_url(url);
+/// Turn a read TOC into its settled status, through `cache`. A cached
+/// answer for this disc ID is re-sent without touching the network. A
+/// disc seen for the first time gets a `Reading` event before `lookup`
+/// runs; a failed lookup being retried does not, so the TUI keeps showing
+/// the failure until the retry replaces it.
+fn settle_disc(
+    drive: CdDrive,
+    toc: DiscToc,
+    cache: &mut DiscLookupCache,
+    emit: &dyn Fn(CdStatusEvent),
+    lookup: impl FnOnce(&str) -> Result<zytunes::musicbrainz::DiscLookupResponse, MbError>,
+) {
+    let mb_disc_id = compute_disc_id(&toc);
+    match cache.get(&mb_disc_id) {
+        Some(hit) if hit.retry_at.is_none_or(|t| Instant::now() < t) => {
+            emit(hit.status.clone());
+            return;
+        }
+        Some(_) => {}
+        None => emit(CdStatusEvent::Reading {
+            drive: drive.clone(),
+            toc: toc.clone(),
+            mb_disc_id: mb_disc_id.clone(),
+        }),
     }
 
-    match client.lookup_disc(&mb_disc_id) {
+    let unknown = |reason: String| CdStatusEvent::UnknownDisc {
+        drive: drive.clone(),
+        toc: toc.clone(),
+        mb_disc_id: mb_disc_id.clone(),
+        reason,
+    };
+    let (status, failed) = match lookup(&mb_disc_id) {
         Ok(resp) => {
             let mut releases = resp.releases;
             if releases.is_empty() {
-                CdStatusEvent::UnknownDisc {
-                    drive,
-                    toc,
-                    mb_disc_id,
-                    reason: "no MusicBrainz match for this disc".into(),
-                }
+                (unknown("no MusicBrainz match for this disc".into()), false)
             } else {
                 let primary = releases.remove(0);
-                CdStatusEvent::Identified {
-                    drive,
-                    toc,
-                    mb_disc_id,
+                let identified = CdStatusEvent::Identified {
+                    drive: drive.clone(),
+                    toc: toc.clone(),
+                    mb_disc_id: mb_disc_id.clone(),
                     primary: Box::new(primary),
                     alternates: releases,
-                }
+                };
+                (identified, false)
             }
         }
-        Err(MbError::NotFound) => CdStatusEvent::UnknownDisc {
-            drive,
-            toc,
-            mb_disc_id,
-            reason: "disc ID not in MusicBrainz".into(),
-        },
-        Err(MbError::MissingUserAgent) => CdStatusEvent::UnknownDisc {
-            drive,
-            toc,
-            mb_disc_id,
-            reason: "set musicbrainz_user_agent in config".into(),
-        },
-        Err(e) => CdStatusEvent::UnknownDisc {
-            drive,
-            toc,
-            mb_disc_id,
-            reason: format!("MusicBrainz lookup failed: {e}"),
-        },
-    }
+        Err(MbError::NotFound) => (unknown("disc ID not in MusicBrainz".into()), false),
+        Err(MbError::MissingUserAgent) => {
+            (unknown("set musicbrainz_user_agent in config".into()), true)
+        }
+        Err(e) => (unknown(format!("MusicBrainz lookup failed: {e}")), true),
+    };
+    cache.entry = Some(CachedDiscLookup {
+        mb_disc_id,
+        status: status.clone(),
+        retry_at: failed.then(|| Instant::now() + DISC_LOOKUP_RETRY),
+    });
+    emit(status);
 }
 
 /// Extract the first embedded picture from any of `paths` via lofty (handles
@@ -3556,6 +3666,136 @@ fn parse_storage_line(line: &str) -> Option<StorageInfo> {
 mod tests {
     use super::*;
 
+    mod disc_lookup {
+        use super::super::*;
+        use std::cell::{Cell, RefCell};
+        use zytunes::cd::discid::TocTrack;
+        use zytunes::musicbrainz::DiscLookupResponse;
+
+        fn drive() -> CdDrive {
+            CdDrive {
+                path: PathBuf::from("/dev/sr0"),
+                name: "Optical".into(),
+                media_present: Some(true),
+            }
+        }
+
+        fn toc(lead_out: u32) -> DiscToc {
+            DiscToc {
+                first_track: 1,
+                last_track: 1,
+                lead_out_lba: lead_out,
+                tracks: vec![TocTrack {
+                    number: 1,
+                    offset_lba: 150,
+                }],
+            }
+        }
+
+        fn release() -> Release {
+            Release {
+                id: "r1".into(),
+                title: "Album".into(),
+                date: None,
+                country: None,
+                artist_credit: vec![],
+                media: vec![],
+                release_group: None,
+                barcode: None,
+                asin: None,
+                status: None,
+                packaging: None,
+                text_representation: None,
+                label_info: vec![],
+                genres: vec![],
+            }
+        }
+
+        /// Run one poll of `toc`; returns the event kinds emitted and
+        /// whether the network lookup ran.
+        fn poll(
+            cache: &mut DiscLookupCache,
+            toc: DiscToc,
+            answer: Result<Vec<Release>, MbError>,
+        ) -> (Vec<&'static str>, bool) {
+            let events = RefCell::new(Vec::new());
+            let looked_up = Cell::new(false);
+            settle_disc(
+                drive(),
+                toc,
+                cache,
+                &|e| {
+                    events.borrow_mut().push(match e {
+                        CdStatusEvent::Reading { .. } => "reading",
+                        CdStatusEvent::Identified { .. } => "identified",
+                        CdStatusEvent::UnknownDisc { .. } => "unknown",
+                        CdStatusEvent::NoDrive | CdStatusEvent::NoMedia => "other",
+                    })
+                },
+                |id| {
+                    looked_up.set(true);
+                    answer.map(|releases| DiscLookupResponse {
+                        id: id.into(),
+                        releases,
+                    })
+                },
+            );
+            (events.into_inner(), looked_up.get())
+        }
+
+        #[test]
+        fn a_new_disc_reads_then_settles_and_the_answer_is_cached() {
+            let mut cache = DiscLookupCache::default();
+            let (events, looked_up) = poll(&mut cache, toc(1_000), Ok(vec![release()]));
+            assert_eq!(events, ["reading", "identified"]);
+            assert!(looked_up);
+
+            // The next poll of the same disc never touches the network.
+            let (events, looked_up) = poll(&mut cache, toc(1_000), Err(MbError::NotFound));
+            assert_eq!(events, ["identified"]);
+            assert!(!looked_up);
+        }
+
+        #[test]
+        fn not_found_is_a_settled_answer() {
+            let mut cache = DiscLookupCache::default();
+            assert_eq!(
+                poll(&mut cache, toc(1_000), Err(MbError::NotFound)).0,
+                ["reading", "unknown"]
+            );
+            let (events, looked_up) = poll(&mut cache, toc(1_000), Ok(vec![release()]));
+            assert_eq!(events, ["unknown"]);
+            assert!(!looked_up);
+        }
+
+        #[test]
+        fn a_failed_lookup_is_retried_after_the_window_without_a_second_reading() {
+            let mut cache = DiscLookupCache::default();
+            poll(&mut cache, toc(1_000), Err(MbError::MissingUserAgent));
+            // Inside the window: served from the cache.
+            let (_, looked_up) = poll(&mut cache, toc(1_000), Ok(vec![release()]));
+            assert!(!looked_up);
+
+            cache.entry.as_mut().unwrap().retry_at = Some(Instant::now());
+            let (events, looked_up) = poll(&mut cache, toc(1_000), Ok(vec![release()]));
+            assert!(looked_up);
+            assert_eq!(
+                events,
+                ["identified"],
+                "a retry keeps the failure up, no Reading"
+            );
+        }
+
+        #[test]
+        fn a_different_disc_is_looked_up_afresh() {
+            let mut cache = DiscLookupCache::default();
+            poll(&mut cache, toc(1_000), Ok(vec![release()]));
+            let (events, looked_up) = poll(&mut cache, toc(2_000), Ok(vec![release()]));
+            assert_eq!(events, ["reading", "identified"]);
+            assert!(looked_up);
+        }
+    }
+
     fn fresh_dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join("zytunes-sweep-tests").join(name);
         let _ = std::fs::remove_dir_all(&d);
@@ -3711,7 +3951,7 @@ mod tests {
         let mut total = 1usize;
         let mut deferred = std::collections::VecDeque::new();
 
-        cmd_tx.send(BgCommand::CancelRip).unwrap();
+        cmd_tx.send(BgCommand::Connect).unwrap();
         cmd_tx.send(BgCommand::CancelSync).unwrap();
         cmd_tx.send(BgCommand::Disconnect).unwrap();
         assert!(drain_sync_commands(
@@ -3721,15 +3961,15 @@ mod tests {
             &mut queue,
             &mut total
         ));
-        cmd_tx.send(BgCommand::CancelRip).unwrap();
+        cmd_tx.send(BgCommand::Connect).unwrap();
         assert!(!cancel_requested(&cmd_rx, &mut deferred));
 
         assert!(matches!(
             deferred.make_contiguous(),
             [
-                BgCommand::CancelRip,
+                BgCommand::Connect,
                 BgCommand::Disconnect,
-                BgCommand::CancelRip
+                BgCommand::Connect
             ]
         ));
     }

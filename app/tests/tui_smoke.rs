@@ -137,3 +137,236 @@ fn label(cmd: &BgCommand) -> &'static str {
         _ => "other",
     }
 }
+
+/// A three-track disc, identified by MusicBrainz.
+fn identified_disc() -> zytunes::background::CdStatusEvent {
+    use zytunes::cd::discid::{DiscToc, TocTrack};
+    use zytunes::cd::drive::CdDrive;
+    use zytunes::musicbrainz::{ArtistCredit, Medium, Release, Track};
+    let titles = ["Opening Theme", "Level Two", "Boss Fight"];
+    zytunes::background::CdStatusEvent::Identified {
+        drive: CdDrive {
+            path: "/dev/sr0".into(),
+            name: "Optical".into(),
+            media_present: Some(true),
+        },
+        // 3:20, 2:00, 1:20.
+        toc: DiscToc {
+            first_track: 1,
+            last_track: 3,
+            lead_out_lba: 30_150,
+            tracks: vec![
+                TocTrack {
+                    number: 1,
+                    offset_lba: 150,
+                },
+                TocTrack {
+                    number: 2,
+                    offset_lba: 15_150,
+                },
+                TocTrack {
+                    number: 3,
+                    offset_lba: 24_150,
+                },
+            ],
+        },
+        mb_disc_id: "TEST-DISC-ID".into(),
+        primary: Box::new(Release {
+            id: "r1".into(),
+            title: "Cartridge Classics".into(),
+            date: None,
+            country: None,
+            artist_credit: vec![ArtistCredit {
+                name: "The Chiptunes".into(),
+                joinphrase: None,
+                artist: None,
+            }],
+            media: vec![Medium {
+                position: Some(1),
+                format: Some("CD".into()),
+                track_count: Some(3),
+                discs: vec![],
+                tracks: titles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| Track {
+                        id: format!("t{i}"),
+                        number: (i + 1).to_string(),
+                        position: Some(i as u32 + 1),
+                        title: (*t).into(),
+                        length: None,
+                        recording: None,
+                        artist_credit: vec![],
+                    })
+                    .collect(),
+            }],
+            release_group: None,
+            barcode: None,
+            asin: None,
+            status: None,
+            packaging: None,
+            text_representation: None,
+            label_info: vec![],
+            genres: vec![],
+        }),
+        alternates: vec![],
+    }
+}
+
+/// Inserting a disc flags it in the footer; `v` opens the Disc view, the
+/// MusicBrainz popup opens by itself, and after Esc the disc flies into
+/// the drive. Then a rip shows per-row status.
+#[test]
+fn disc_view_flow() {
+    use zytunes::background::{RipEvent, RipTrackResult};
+    let mut h = Harness::new(120, 40);
+    h.push_event(BgEvent::LibraryLoaded(Ok(Box::new(MockLibrary::small()))));
+    h.step();
+
+    h.push_event(BgEvent::CdStatus(identified_disc()));
+    h.step();
+    assert!(h.render().contains("CD inserted — press v"));
+
+    h.key(KeyCode::Char('v'));
+    assert!(h.app.import_overlay.is_some(), "popup offered on arrival");
+    h.key(KeyCode::Esc);
+    insta::assert_snapshot!("disc_view_intro", h.render());
+
+    for _ in 0..40 {
+        h.tick();
+    }
+    h.push_event(BgEvent::RipEvent(RipEvent::Started {
+        position: 1,
+        current: 1,
+        total: 2,
+    }));
+    h.push_event(BgEvent::RipEvent(RipEvent::TrackDone {
+        position: 1,
+        track_title: "Opening Theme".into(),
+        result: RipTrackResult::Ripped,
+    }));
+    h.push_event(BgEvent::RipEvent(RipEvent::Started {
+        position: 2,
+        current: 2,
+        total: 2,
+    }));
+    h.push_event(BgEvent::RipEvent(RipEvent::Progress { elapsed_ms: 60_000 }));
+    h.step();
+    let frame = h.render();
+    assert!(frame.contains("★ DONE"));
+    assert!(frame.contains("50%"));
+    insta::assert_snapshot!("disc_view_ripping", frame);
+
+    // The rip finishes and auto-ejects: the view stays with the results
+    // while the disc slides back out of the drive.
+    h.push_event(BgEvent::RipEvent(RipEvent::TrackDone {
+        position: 2,
+        track_title: "Level Two".into(),
+        result: RipTrackResult::Ripped,
+    }));
+    h.push_event(BgEvent::RipEvent(RipEvent::Complete {
+        ripped: 2,
+        failed: 0,
+        cancelled: false,
+        ejected: true,
+    }));
+    h.push_event(BgEvent::CdStatus(
+        zytunes::background::CdStatusEvent::NoMedia,
+    ));
+    h.step();
+    for _ in 0..40 {
+        h.tick();
+    }
+    h.step();
+    let frame = h.render();
+    assert!(frame.contains("DISC EJECTED"));
+    insta::assert_snapshot!("disc_view_ejected", frame);
+}
+
+/// Two pressings of the disc: `]` shows the other one's details, and the
+/// popup opens on it.
+#[test]
+fn disc_view_match_picker() {
+    use zytunes::background::CdStatusEvent;
+    let mut h = Harness::new(120, 40);
+    h.push_event(BgEvent::LibraryLoaded(Ok(Box::new(MockLibrary::small()))));
+    h.step();
+    let CdStatusEvent::Identified {
+        drive,
+        toc,
+        mb_disc_id,
+        primary,
+        ..
+    } = identified_disc()
+    else {
+        unreachable!()
+    };
+    let mut other = (*primary).clone();
+    other.id = "r2".into();
+    other.country = Some("JP".into());
+    other.date = Some("1994-03-02".into());
+    other.barcode = Some("4988001234567".into());
+    h.push_event(BgEvent::CdStatus(CdStatusEvent::Identified {
+        drive,
+        toc,
+        mb_disc_id,
+        primary,
+        alternates: vec![other],
+    }));
+    h.step();
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Esc);
+    for _ in 0..40 {
+        h.tick();
+    }
+    h.key(KeyCode::Char(']'));
+    h.step();
+    let frame = h.render();
+    assert!(frame.contains("MATCH 2/2"));
+    assert!(frame.contains("JP · 1994-03-02 · 4988001234567"));
+    insta::assert_snapshot!("disc_view_match_picker", frame);
+    h.key(KeyCode::Char('i'));
+    assert_eq!(
+        h.app.import_overlay.as_ref().unwrap().current_release().id,
+        "r2"
+    );
+}
+
+/// A lookup that failed says why on the view, and `R` asks again.
+#[test]
+fn disc_view_lookup_failed() {
+    use zytunes::background::CdStatusEvent;
+    let mut h = Harness::new(120, 40);
+    h.push_event(BgEvent::LibraryLoaded(Ok(Box::new(MockLibrary::small()))));
+    h.step();
+    let CdStatusEvent::Identified {
+        drive,
+        toc,
+        mb_disc_id,
+        ..
+    } = identified_disc()
+    else {
+        unreachable!()
+    };
+    h.push_event(BgEvent::CdStatus(CdStatusEvent::UnknownDisc {
+        drive,
+        toc,
+        mb_disc_id,
+        reason: "MusicBrainz lookup failed: transport error: timed out reading response".into(),
+    }));
+    h.step();
+    h.key(KeyCode::Char('v'));
+    for _ in 0..40 {
+        h.tick();
+    }
+    h.step();
+    let frame = h.render();
+    assert!(frame.contains("R ASKS AGAIN · / SEARCHES"));
+    assert!(frame.contains("timed out reading response"));
+    insta::assert_snapshot!("disc_view_lookup_failed", frame);
+    h.key(KeyCode::Char('R'));
+    assert!(h
+        .drain_commands()
+        .iter()
+        .any(|c| matches!(c, BgCommand::DetectCd { relookup: true, .. })));
+}

@@ -112,44 +112,37 @@ pub struct RipProgress {
     pub percent: Option<u8>,
 }
 
-/// Build the ffmpeg command line for ripping a single track from a CD via
-/// the `libcdio` input demuxer.
+/// Build the ffmpeg command that encodes raw CD audio arriving on stdin
+/// (16-bit little-endian stereo at 44.1 kHz, as
+/// [`super::read::TrackReader`] delivers it) into `output` at `fidelity`.
 ///
-/// Returns the program name and argv tail so callers can spawn it or inspect
-/// it for tests. `drive_device` should be a node ffmpeg can open via the
-/// `libcdio` input — typically `/dev/srN` on Linux.
-///
-/// **macOS note:** stock Homebrew ffmpeg ships without `--enable-libcdio`,
-/// so this command would fail with "Unknown input format: 'libcdio'".
-/// The macOS path goes through [`build_ffmpeg_command_from_file`] instead,
-/// reading the AIFF files macOS auto-mounts under `/Volumes/<title>/`.
-/// [`build_command_for_track`] dispatches between the two.
-pub fn build_ffmpeg_command(
-    drive_device: &Path,
-    track_number: u8,
-    fidelity: RipFidelity,
-    output: &Path,
-) -> (PathBuf, Vec<String>) {
-    let mut args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "warning".into(),
+/// This is the Linux rip: the disc is read by a `TrackReader` (the
+/// kernel's CD-audio ioctl; ffmpeg's `libcdio` input cannot select a
+/// track, see [`super::read`]) and copied in. macOS reads the
+/// auto-mounted AIFF files instead ([`build_ffmpeg_command_from_file`]);
+/// [`rip_track_cancellable`] picks the path.
+pub fn build_pcm_encoder_command(fidelity: RipFidelity, output: &Path) -> (PathBuf, Vec<String>) {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        "warning",
         // Always overwrite — the worker chooses the destination path.
-        "-y".into(),
+        "-y",
         // Stream key=value progress lines to stdout so `rip_track_cancellable`
         // can render per-track progress in the TUI. Doesn't slow the rip.
-        "-progress".into(),
-        "pipe:1".into(),
-        // `libcdio` demuxer reads audio CDs track-addressably.
-        "-f".into(),
-        "libcdio".into(),
-        "-i".into(),
-        drive_device.to_string_lossy().into_owned(),
-        // ffmpeg's libcdio input exposes each track as a separate input stream;
-        // -map selects the requested track (0-indexed in ffmpeg).
-        "-map".into(),
-        format!("0:{}", track_number.saturating_sub(1)),
-    ];
+        "-progress",
+        "pipe:1",
+        "-f",
+        "s16le",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-i",
+        "pipe:0",
+    ]
+    .map(String::from)
+    .to_vec();
 
     extend_codec_args(&mut args, fidelity);
 
@@ -158,7 +151,7 @@ pub fn build_ffmpeg_command(
 }
 
 /// Append the codec / quality / output-format switch for `fidelity` onto
-/// `args`. Shared between [`build_ffmpeg_command`] (libcdio input) and
+/// `args`. Shared between [`build_pcm_encoder_command`] (disc PCM) and
 /// [`build_ffmpeg_command_from_file`] (file input) so a fidelity change
 /// can't drift between the two.
 ///
@@ -238,7 +231,7 @@ fn extend_codec_args(args: &mut Vec<String>, fidelity: RipFidelity) {
 /// Build the ffmpeg command line for ripping a single track from an
 /// already-resolved audio file path (e.g. a macOS-auto-mounted CDDA AIFF).
 ///
-/// Same codec / quality switch as [`build_ffmpeg_command`]. Drops `-f` /
+/// Same codec / quality switch as [`build_pcm_encoder_command`]. Drops `-f` /
 /// `-map`: ffmpeg infers the format from the file extension, and AIFF
 /// inputs expose one stream so no map selection is needed. `-vn` strips
 /// any incidental video/picture stream (a no-op for CDDA AIFFs, kept
@@ -254,7 +247,7 @@ pub fn build_ffmpeg_command_from_file(
         "-loglevel".into(),
         "warning".into(),
         "-y".into(),
-        // Progress on stdout. See `build_ffmpeg_command` for the rationale.
+        // Progress on stdout. See `build_pcm_encoder_command` for the rationale.
         "-progress".into(),
         "pipe:1".into(),
         "-i".into(),
@@ -272,7 +265,9 @@ pub fn build_ffmpeg_command_from_file(
 /// track as `<N> <title>.aiff` alongside a `.TOC.plist` marker file.
 /// Reading these directly with `ffmpeg -i <aiff>` works with stock
 /// Homebrew ffmpeg (which does not ship `--enable-libcdio`).
-#[cfg(target_os = "macos")]
+///
+/// Compiled everywhere so callers can branch with `cfg!` (there is no
+/// `/Volumes` elsewhere, so it finds nothing).
 pub fn find_macos_cd_aiff(track_number: u8) -> Option<PathBuf> {
     find_aiff_under_volumes_root(Path::new("/Volumes"), track_number)
 }
@@ -285,7 +280,6 @@ pub fn find_macos_cd_aiff(track_number: u8) -> Option<PathBuf> {
 /// `find_macos_cd_aiff` is the only non-test caller and it's gated to
 /// macOS, so on Linux the function looks dead to clippy in non-test
 /// builds. Allow it — the unit tests do exercise it on all platforms.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn find_aiff_under_volumes_root(volumes_root: &Path, track_number: u8) -> Option<PathBuf> {
     let entries = std::fs::read_dir(volumes_root).ok()?;
     for entry in entries.flatten() {
@@ -327,37 +321,6 @@ fn find_aiff_under_volumes_root(volumes_root: &Path, track_number: u8) -> Option
 /// device node. Returns `None` on macOS when no audio CD is mounted —
 /// the caller surfaces a clear "insert disc" error rather than handing
 /// off a guaranteed-to-fail libcdio invocation.
-#[cfg(target_os = "macos")]
-pub fn build_command_for_track(
-    drive_device: &Path,
-    track_number: u8,
-    fidelity: RipFidelity,
-    output: &Path,
-) -> Result<(PathBuf, Vec<String>), RipError> {
-    // Linux-only param on this branch — kept on the signature for
-    // cross-platform parity at the call site.
-    let _ = drive_device;
-    match find_macos_cd_aiff(track_number) {
-        Some(aiff) => Ok(build_ffmpeg_command_from_file(&aiff, fidelity, output)),
-        None => Err(RipError::CdNotMounted(track_number)),
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn build_command_for_track(
-    drive_device: &Path,
-    track_number: u8,
-    fidelity: RipFidelity,
-    output: &Path,
-) -> Result<(PathBuf, Vec<String>), RipError> {
-    Ok(build_ffmpeg_command(
-        drive_device,
-        track_number,
-        fidelity,
-        output,
-    ))
-}
-
 /// Validate that `toc` actually contains the requested track number.
 ///
 /// Returns the track entry on success; the caller uses it for length-based
@@ -370,6 +333,30 @@ pub fn require_track(
         .iter()
         .find(|t| t.number == track_number)
         .ok_or(RipError::UnknownTrack(track_number))
+}
+
+/// The encoder command for a rip, and on Linux the disc reader feeding
+/// its stdin. macOS encodes the auto-mounted AIFF file directly.
+#[allow(clippy::type_complexity)]
+fn rip_command(
+    drive_device: &Path,
+    toc: &DiscToc,
+    track_number: u8,
+    fidelity: RipFidelity,
+    output: &Path,
+) -> Result<(PathBuf, Vec<String>, Option<super::read::TrackReader>), RipError> {
+    if cfg!(target_os = "macos") {
+        let _ = (drive_device, toc);
+        let aiff = find_macos_cd_aiff(track_number).ok_or(RipError::CdNotMounted(track_number))?;
+        let (program, args) = build_ffmpeg_command_from_file(&aiff, fidelity, output);
+        Ok((program, args, None))
+    } else {
+        // Read-ahead buffer: ~3 s of audio keeps the drive streaming
+        // while the encoder catches up.
+        let reader = super::read::TrackReader::open(drive_device, toc, track_number, 0, 32)?;
+        let (program, args) = build_pcm_encoder_command(fidelity, output);
+        Ok((program, args, Some(reader)))
+    }
 }
 
 /// Rip a single track, blocking until ffmpeg exits.
@@ -399,7 +386,7 @@ pub fn rip_track(
 
 /// Like [`rip_track`] but consults `is_cancelled` between IO operations and
 /// kills the ffmpeg child if it ever returns `true`. Used by the background
-/// worker for `BgCommand::CancelRip` support.
+/// worker, whose `is_cancelled` reads the rip request's cancel flag.
 ///
 /// `on_progress` receives the elapsed audio time in microseconds, parsed
 /// from ffmpeg's `-progress pipe:1` `out_time_us` lines. The worker turns
@@ -417,13 +404,33 @@ pub fn rip_track_cancellable(
     use std::sync::{Arc, Mutex};
 
     require_track(toc, track_number)?;
-    let (program, args) = build_command_for_track(drive_device, track_number, fidelity, output)?;
+    let (program, args, disc_input) =
+        rip_command(drive_device, toc, track_number, fidelity, output)?;
     let mut child = std::process::Command::new(&program)
         .args(&args)
+        .stdin(if disc_input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| RipError::Spawn(e.to_string()))?;
+
+    // Linux: copy the disc's PCM into the encoder on a thread. The copy
+    // ends when the reader has delivered exactly the track (or failed);
+    // dropping stdin then lets the encoder finalise the file.
+    let feeder = disc_input.map(|mut reader| {
+        let killer = reader.killer();
+        let mut stdin = child.stdin.take().expect("stdin piped for disc input");
+        let handle = std::thread::spawn(move || {
+            let copied = std::io::copy(&mut reader, &mut stdin);
+            drop(stdin);
+            copied.map(|_| ())
+        });
+        (killer, handle)
+    });
 
     // Drain ffmpeg stdout on a background thread, parsing the key=value
     // `-progress` block to surface elapsed audio time. ffmpeg emits
@@ -504,9 +511,13 @@ pub fn rip_track_cancellable(
                     stderr: String::new(),
                 });
             }
-            // Truly cancelled mid-rip — best-effort kill.
+            // Truly cancelled mid-rip — best-effort kill, the disc
+            // reader too (its copy thread may be waiting on the drive).
             let _ = child.kill();
             let _ = child.wait();
+            if let Some((killer, _)) = &feeder {
+                killer.kill();
+            }
             break Err(RipError::Cancelled);
         }
         match child.try_wait() {
@@ -547,8 +558,19 @@ pub fn rip_track_cancellable(
         })
         .unwrap_or_default();
 
+    // The disc read's own outcome. An encoder that finished cleanly on a
+    // truncated stream (the read failed mid-track) must not pass as a rip.
+    let read_outcome = feeder.map(|(_, handle)| {
+        handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("disc reader panicked")))
+    });
+
     match exit_outcome {
-        Ok(_) => Ok(output.to_path_buf()),
+        Ok(_) => match read_outcome {
+            Some(Err(e)) => Err(RipError::DiscRead(e.to_string())),
+            _ => Ok(output.to_path_buf()),
+        },
         Err(RipError::FfmpegFailed { exit_code, .. }) => {
             Err(RipError::FfmpegFailed { exit_code, stderr })
         }
@@ -608,6 +630,9 @@ pub enum RipError {
     /// surface this distinctly rather than passing through to libcdio
     /// because stock Homebrew ffmpeg doesn't ship that demuxer.
     CdNotMounted(u8),
+    /// Reading the track off the disc failed (Linux): the drive stopped
+    /// delivering audio before the track ended.
+    DiscRead(String),
 }
 
 impl std::fmt::Display for RipError {
@@ -632,6 +657,7 @@ impl std::fmt::Display for RipError {
                 f,
                 "audio CD not mounted (looked for track {track} under /Volumes/*/.TOC.plist) — insert the disc and wait for macOS to mount it"
             ),
+            RipError::DiscRead(e) => write!(f, "reading the disc failed: {e}"),
         }
     }
 }
@@ -662,51 +688,25 @@ mod tests {
     }
 
     #[test]
-    fn build_command_uses_libcdio_input() {
-        let (prog, args) = build_ffmpeg_command(
-            Path::new("/dev/rdisk4"),
-            1,
-            RipFidelity::Mp3V0,
-            Path::new("/tmp/track1.mp3"),
-        );
+    fn pcm_encoder_reads_raw_cd_audio_from_stdin() {
+        let (prog, args) =
+            build_pcm_encoder_command(RipFidelity::Mp3V0, Path::new("/tmp/track1.mp3"));
         assert_eq!(prog.to_str(), Some("ffmpeg"));
-        assert!(args.iter().any(|a| a == "libcdio"));
-        assert!(args.iter().any(|a| a == "/dev/rdisk4"));
-        assert!(args.iter().any(|a| a == "/tmp/track1.mp3"));
-    }
-
-    #[test]
-    fn build_command_zero_indexes_track_for_map() {
-        let (_p, args) = build_ffmpeg_command(
-            Path::new("/dev/sr0"),
-            3,
-            RipFidelity::Mp3Cbr320,
-            Path::new("/tmp/t3.mp3"),
+        let at = |flag: &str| args.iter().position(|a| a == flag).expect(flag);
+        assert_eq!(args[at("-i") + 1], "pipe:0");
+        assert_eq!(args[at("-f") + 1], "s16le", "first -f is the input format");
+        assert_eq!(args[at("-ar") + 1], "44100");
+        assert_eq!(args[at("-ac") + 1], "2");
+        assert!(
+            !args.iter().any(|a| a == "libcdio"),
+            "the disc is read elsewhere"
         );
-        let map_idx = args.iter().position(|a| a == "-map").expect("-map present");
-        assert_eq!(args[map_idx + 1], "0:2");
-    }
-
-    #[test]
-    fn build_command_track_one_maps_to_index_zero() {
-        let (_p, args) = build_ffmpeg_command(
-            Path::new("/dev/sr0"),
-            1,
-            RipFidelity::Wav,
-            Path::new("/tmp/t1.wav"),
-        );
-        let map_idx = args.iter().position(|a| a == "-map").unwrap();
-        assert_eq!(args[map_idx + 1], "0:0");
+        assert_eq!(args.last().unwrap(), "/tmp/track1.mp3");
     }
 
     #[test]
     fn build_command_mp3_320_sets_cbr_bitrate() {
-        let (_p, args) = build_ffmpeg_command(
-            Path::new("/dev/sr0"),
-            1,
-            RipFidelity::Mp3Cbr320,
-            Path::new("/tmp/t.mp3"),
-        );
+        let (_p, args) = build_pcm_encoder_command(RipFidelity::Mp3Cbr320, Path::new("/tmp/t.mp3"));
         assert!(args.iter().any(|a| a == "libmp3lame"));
         let b_idx = args.iter().position(|a| a == "-b:a").unwrap();
         assert_eq!(args[b_idx + 1], "320k");
@@ -714,12 +714,7 @@ mod tests {
 
     #[test]
     fn build_command_flac_uses_flac_codec() {
-        let (_p, args) = build_ffmpeg_command(
-            Path::new("/dev/sr0"),
-            1,
-            RipFidelity::Flac,
-            Path::new("/tmp/t.flac"),
-        );
+        let (_p, args) = build_pcm_encoder_command(RipFidelity::Flac, Path::new("/tmp/t.flac"));
         let c_idx = args.iter().position(|a| a == "-codec:a").unwrap();
         assert_eq!(args[c_idx + 1], "flac");
     }
@@ -750,12 +745,7 @@ mod tests {
 
     #[test]
     fn build_command_aac_sets_256k_cbr() {
-        let (_p, args) = build_ffmpeg_command(
-            Path::new("/dev/sr0"),
-            1,
-            RipFidelity::Aac,
-            Path::new("/tmp/t.m4a"),
-        );
+        let (_p, args) = build_pcm_encoder_command(RipFidelity::Aac, Path::new("/tmp/t.m4a"));
         let c_idx = args.iter().position(|a| a == "-codec:a").unwrap();
         assert_eq!(args[c_idx + 1], "aac");
         let b_idx = args.iter().position(|a| a == "-b:a").unwrap();
@@ -802,9 +792,8 @@ mod tests {
                 fidelity,
                 Path::new("/tmp/out.m4a.part"),
             );
-            // There can be more than one `-f` in the libcdio variant
-            // (`-f libcdio` for input) but for the file path the only
-            // `-f` should be the output muxer.
+            // The PCM encoder has an input `-f s16le` too, but for the
+            // file path the only `-f` should be the output muxer.
             let f_positions: Vec<_> = args
                 .iter()
                 .enumerate()
@@ -822,33 +811,20 @@ mod tests {
                 "fidelity {fidelity:?} should use -f {expected_format}"
             );
 
-            // libcdio path should also carry the output muxer (the input
-            // -f libcdio is still there too).
-            let (_p, libcdio_args) = build_ffmpeg_command(
-                Path::new("/dev/sr0"),
-                1,
-                fidelity,
-                Path::new("/tmp/out.part"),
-            );
-            let output_f_count = libcdio_args
-                .iter()
-                .filter(|a| **a == expected_format)
-                .count();
+            // The disc-PCM path should also carry the output muxer (after
+            // its input `-f s16le`).
+            let (_p, pcm_args) = build_pcm_encoder_command(fidelity, Path::new("/tmp/out.part"));
+            let output_f_count = pcm_args.iter().filter(|a| **a == expected_format).count();
             assert!(
                 output_f_count >= 1,
-                "libcdio path should also emit -f {expected_format} for fidelity {fidelity:?}"
+                "disc-PCM path should also emit -f {expected_format} for fidelity {fidelity:?}"
             );
         }
     }
 
     #[test]
     fn build_command_alac_uses_alac_codec_and_no_bitrate() {
-        let (_p, args) = build_ffmpeg_command(
-            Path::new("/dev/sr0"),
-            1,
-            RipFidelity::Alac,
-            Path::new("/tmp/t.m4a"),
-        );
+        let (_p, args) = build_pcm_encoder_command(RipFidelity::Alac, Path::new("/tmp/t.m4a"));
         let c_idx = args.iter().position(|a| a == "-codec:a").unwrap();
         assert_eq!(args[c_idx + 1], "alac");
         // Lossless — no bitrate flag should appear.
@@ -915,7 +891,7 @@ mod tests {
 
     #[test]
     fn build_from_file_carries_codec_args_across_fidelities() {
-        // Same codec branches as build_ffmpeg_command — guard against
+        // Same codec branches as build_pcm_encoder_command — guard against
         // the two paths drifting if a future codec change touches only
         // one of them.
         for (fidelity, expected_codec) in [
