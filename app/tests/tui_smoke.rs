@@ -104,6 +104,159 @@ fn device_connect_flow() {
     insta::assert_snapshot!("device_connect_flow", frame);
 }
 
+/// Connected Zune in Device mode, as `device_connect_flow` leaves it.
+fn connected_device_harness() -> Harness {
+    let mut h = Harness::new(120, 40);
+    h.push_event(BgEvent::LibraryLoaded(Ok(Box::new(MockLibrary::small()))));
+    h.push_event(BgEvent::DeviceDetected(DeviceInfo {
+        name: "Zune 30 (test)".into(),
+        firmware_version: Some("3.30".into()),
+        serial_number: Some("TEST-0001".into()),
+        usb_mode: Some("MTPZ".into()),
+        manufacturer: Some("Microsoft".into()),
+        model: Some("Zune 30".into()),
+        family: DeviceFamily::Zune,
+        volume_format: None,
+    }));
+    h.push_event(BgEvent::SessionReady(None));
+    h.push_event(BgEvent::DeviceTracksLoaded(vec![device_entry(
+        100,
+        "Radiohead/Kid A/Idioteque.mp3",
+    )]));
+    h.step();
+    h.key(KeyCode::Char('v'));
+    assert_eq!(h.app.browse_mode, zytunes::app::BrowseMode::Device);
+    h.drain_commands();
+    h
+}
+
+fn toast(h: &Harness) -> Option<(String, bool)> {
+    h.app
+        .toast_message
+        .as_ref()
+        .map(|(msg, _, is_error)| (msg.clone(), *is_error))
+}
+
+/// `B` asks first (showing where the files go), `Enter` hands the job to
+/// the worker, and the worker's progress and completion drive the sync bar
+/// and a toast.
+#[test]
+fn device_dump_flow() {
+    let mut h = connected_device_harness();
+    h.app.dump_dir = Some("/backups/zune".into());
+    // The connect flow's "Loaded … tracks" toast would sit on the modal.
+    h.app.toast_message = None;
+
+    h.key(KeyCode::Char('B'));
+    assert_eq!(
+        h.app.pending_dump.as_deref(),
+        Some(std::path::Path::new("/backups/zune"))
+    );
+    assert!(
+        h.drain_commands().is_empty(),
+        "nothing runs before the confirm"
+    );
+    insta::assert_snapshot!("device_dump_confirm", h.render());
+
+    h.key(KeyCode::Enter);
+    assert!(h.app.pending_dump.is_none());
+    let cmds = h.drain_commands();
+    assert!(
+        matches!(
+            cmds.as_slice(),
+            [BgCommand::DumpDevice { dest }] if dest == std::path::Path::new("/backups/zune")
+        ),
+        "expected one DumpDevice, got {:?}",
+        cmds.iter().map(label).collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        h.app.sync.status,
+        zytunes::app::SyncStatus::Running { .. }
+    ));
+
+    // Esc mid-dump cancels through the sync path.
+    h.key(KeyCode::Esc);
+    assert!(matches!(
+        h.drain_commands().as_slice(),
+        [BgCommand::CancelSync]
+    ));
+
+    h.push_event(BgEvent::DumpComplete {
+        copied: 3,
+        already_there: 10,
+        failed: 0,
+        cancelled: true,
+        error: None,
+    });
+    h.step();
+    assert!(matches!(h.app.sync.status, zytunes::app::SyncStatus::Idle));
+    assert_eq!(
+        toast(&h),
+        Some((
+            "Dump cancelled: 3 copied, 10 already there, 0 failed".into(),
+            false
+        ))
+    );
+}
+
+#[test]
+fn device_dump_esc_at_the_confirm_runs_nothing() {
+    let mut h = connected_device_harness();
+    h.app.dump_dir = Some("/backups/zune".into());
+    h.key(KeyCode::Char('B'));
+    h.key(KeyCode::Esc);
+    assert!(h.app.pending_dump.is_none());
+    assert!(h.drain_commands().is_empty());
+}
+
+#[test]
+fn device_dump_needs_a_connected_device_and_no_running_transfer() {
+    let mut h = Harness::new(120, 40);
+    h.app.browse_mode = zytunes::app::BrowseMode::Device;
+    h.app.dump_dir = Some("/backups/zune".into());
+    h.key(KeyCode::Char('B'));
+    assert!(h.app.pending_dump.is_none());
+    assert_eq!(toast(&h), Some(("Connect a device first".into(), true)));
+
+    let mut h = connected_device_harness();
+    h.app.dump_dir = Some("/backups/zune".into());
+    h.app.sync.status = zytunes::app::SyncStatus::Running {
+        current: 1,
+        total: 5,
+    };
+    h.key(KeyCode::Char('B'));
+    assert!(h.app.pending_dump.is_none());
+    assert_eq!(
+        toast(&h),
+        Some(("Wait for the current transfer to finish".into(), true))
+    );
+}
+
+#[test]
+fn a_dump_the_device_ended_is_an_error_toast() {
+    let mut h = connected_device_harness();
+    h.app.sync.status = zytunes::app::SyncStatus::Running {
+        current: 4,
+        total: 9,
+    };
+    h.push_event(BgEvent::DumpComplete {
+        copied: 4,
+        already_there: 0,
+        failed: 1,
+        cancelled: false,
+        error: Some("Device stopped responding".into()),
+    });
+    h.step();
+    assert!(matches!(h.app.sync.status, zytunes::app::SyncStatus::Idle));
+    assert_eq!(
+        toast(&h),
+        Some((
+            "Dump stopped (4 copied, 0 already there, 1 failed): Device stopped responding".into(),
+            true
+        ))
+    );
+}
+
 fn device_entry(object_id: u64, name: &str) -> zytunes::mtp::parse::DeviceEntry {
     zytunes::mtp::parse::DeviceEntry {
         object_id,
@@ -133,6 +286,7 @@ fn label(cmd: &BgCommand) -> &'static str {
         BgCommand::SyncPhotos { .. } => "SyncPhotos",
         BgCommand::SyncVideos { .. } => "SyncVideos",
         BgCommand::CancelSync => "CancelSync",
+        BgCommand::DumpDevice { .. } => "DumpDevice",
         BgCommand::LoadAlbumArt { .. } => "LoadAlbumArt",
         _ => "other",
     }

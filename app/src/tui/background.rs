@@ -181,6 +181,112 @@ fn defer(deferred: &mut std::collections::VecDeque<BgCommand>, cmd: BgCommand) {
 /// Whether a `CancelSync` is pending, for the loops that take no other
 /// command while they run (remove, photo and video sync). Everything else
 /// read on the way is kept on `deferred` (see [`drain_sync_commands`]).
+/// `DumpDevice`: list the device's tracks and copy them into `dest`,
+/// reporting through the sync progress bar and log. Checks for
+/// `CancelSync` between tracks. Returns `true` when the device went away,
+/// so the caller can drop the session.
+fn run_device_dump(
+    session: &mut dyn DeviceSession,
+    music_root: &str,
+    dest: &std::path::Path,
+    cmd_rx: &mpsc::Receiver<BgCommand>,
+    deferred: &mut std::collections::VecDeque<BgCommand>,
+    event_tx: &mpsc::Sender<BgEvent>,
+) -> bool {
+    use std::ops::ControlFlow;
+    use zytunes::dump::{dump_tracks, DumpStatus};
+
+    let failed_before_copying = |error: String| BgEvent::DumpComplete {
+        copied: 0,
+        already_there: 0,
+        failed: 0,
+        cancelled: false,
+        error: Some(error),
+    };
+    if let Err(e) = std::fs::create_dir_all(dest) {
+        let msg = format!("Cannot create {}: {e}", dest.display());
+        let _ = event_tx.send(failed_before_copying(msg));
+        return false;
+    }
+    let _ = event_tx.send(BgEvent::SyncMessage(
+        "Listing tracks on the device...".into(),
+    ));
+    let tracks = match session.collect_exportable_tracks(music_root) {
+        Ok(tracks) => tracks,
+        Err(e) => {
+            let gone = is_device_gone(&e);
+            let _ = event_tx.send(failed_before_copying(e.to_string()));
+            return gone;
+        }
+    };
+    let _ = event_tx.send(BgEvent::SyncMessage(format!(
+        "Copying {} tracks into {}",
+        tracks.len(),
+        dest.display()
+    )));
+    let _ = event_tx.send(BgEvent::SyncProgress {
+        current: 0,
+        total: tracks.len(),
+        track_name: String::new(),
+    });
+
+    let summary = dump_tracks(session, &tracks, dest, &mut |e| {
+        let _ = event_tx.send(BgEvent::SyncProgress {
+            current: e.index,
+            total: e.total,
+            track_name: e.entry.name.clone(),
+        });
+        // Files already there are the bulk of a resumed run; logging each
+        // would bury the ones that did something.
+        let line = match e.status {
+            DumpStatus::Copied => Some(format!("Copied {}", e.entry.name)),
+            DumpStatus::AlreadyThere => None,
+            DumpStatus::Failed => Some(format!(
+                "FAILED {}: {}",
+                e.entry.name,
+                e.error.unwrap_or_default()
+            )),
+        };
+        if let Some(line) = line {
+            let _ = event_tx.send(BgEvent::SyncMessage(format!(
+                "[{}/{}] {line}",
+                e.index, e.total
+            )));
+        }
+        if cancel_requested(cmd_rx, deferred) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+
+    let _ = event_tx.send(BgEvent::SyncMessage(format!(
+        "Dump: {} copied, {} already there, {} failed{}",
+        summary.copied,
+        summary.already_there,
+        summary.failed.len(),
+        if summary.cancelled {
+            " (cancelled)"
+        } else {
+            ""
+        }
+    )));
+    let error = summary.aborted.as_ref().map(|reason| {
+        format!(
+            "Device stopped responding ({reason}); {} tracks not tried. Replug and press B to continue",
+            summary.not_tried
+        )
+    });
+    let _ = event_tx.send(BgEvent::DumpComplete {
+        copied: summary.copied,
+        already_there: summary.already_there,
+        failed: summary.failed.len(),
+        cancelled: summary.cancelled,
+        error,
+    });
+    summary.aborted.is_some()
+}
+
 fn cancel_requested(
     cmd_rx: &mpsc::Receiver<BgCommand>,
     deferred: &mut std::collections::VecDeque<BgCommand>,
@@ -280,6 +386,12 @@ pub enum BgCommand {
     },
     SyncVideos {
         dir: String,
+    },
+    /// Copy every track off the device into `dest` (see `zytunes::dump`).
+    /// Progress arrives as `SyncProgress` / `SyncMessage`, the end as
+    /// `DumpComplete`; `CancelSync` stops it between tracks.
+    DumpDevice {
+        dest: std::path::PathBuf,
     },
     CancelSync,
     /// Load album art in the background, reading embedded pictures from any
@@ -610,6 +722,14 @@ pub enum BgEvent {
     RemoveComplete {
         success: usize,
         failed: usize,
+    },
+    DumpComplete {
+        copied: usize,
+        already_there: usize,
+        failed: usize,
+        cancelled: bool,
+        /// The listing or the device failed; the message says how.
+        error: Option<String>,
     },
     AcquiredItemsCount(u32),
     /// Parsed sync progress status from MTP vendor op 0x922f.
@@ -1502,6 +1622,27 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                             success, failed
                         )));
                         let _ = event_tx.send(BgEvent::PhotoSyncComplete { success, failed });
+                    } else {
+                        let _ = event_tx.send(BgEvent::Error("No active session".into()));
+                    }
+                }
+                BgCommand::DumpDevice { dest } => {
+                    if let Some(ref mut s) = session {
+                        let music_root = caps.as_ref().map(|c| c.music_root).unwrap_or("/Music");
+                        let gone = run_device_dump(
+                            s.as_mut(),
+                            music_root,
+                            &dest,
+                            &cmd_rx,
+                            &mut deferred,
+                            &event_tx,
+                        );
+                        if gone {
+                            session = None;
+                            let _ = event_tx.send(BgEvent::SessionFailed(
+                                "Device disconnected from USB".into(),
+                            ));
+                        }
                     } else {
                         let _ = event_tx.send(BgEvent::Error("No active session".into()));
                     }

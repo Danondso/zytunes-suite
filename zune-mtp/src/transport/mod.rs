@@ -27,7 +27,16 @@ where
     F: FnMut(&mut [u8]) -> Result<usize, MtpError>,
 {
     let mut buf = vec![0u8; 16384];
-    let n = read_fn(&mut buf)?;
+    let mut n = read_fn(&mut buf)?;
+    if n == 0 {
+        // A container whose length is a multiple of the endpoint's packet
+        // size ends with a zero-length packet, which the loop below never
+        // reads (it stops once it has `expected_len` bytes). It arrives here,
+        // at the start of the next container. Treating it as a short read
+        // left the real container in the pipe, so the next command read a
+        // stale response and the session desynced.
+        n = read_fn(&mut buf)?;
+    }
     if n < 4 {
         return Err(MtpError::Usb("Short USB read".to_string()));
     }
@@ -142,6 +151,26 @@ mod tests {
             Ok(3)
         });
         assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("Short USB read"));
+    }
+
+    #[test]
+    fn reassemble_skips_the_zero_length_packet_ending_the_previous_container() {
+        let mut response = vec![0u8; 12];
+        response[..4].copy_from_slice(&12u32.to_le_bytes());
+        response[4] = 0x03;
+        let mut reads = vec![Vec::new(), response.clone()].into_iter();
+        let result = reassemble_container(|buf| {
+            let r = reads.next().unwrap_or_default();
+            buf[..r.len()].copy_from_slice(&r);
+            Ok(r.len())
+        });
+        assert_eq!(result.unwrap(), response);
+    }
+
+    #[test]
+    fn reassemble_two_empty_reads_are_a_short_read() {
+        let result = reassemble_container(|_buf| Ok(0));
         assert!(result.unwrap_err().to_string().contains("Short USB read"));
     }
 

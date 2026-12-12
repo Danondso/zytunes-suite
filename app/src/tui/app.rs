@@ -1356,6 +1356,8 @@ pub struct App {
     pub removal_queue: Vec<(String, u64)>,
     pub pending_removal: Option<Vec<(String, u64)>>,
     pub pending_cache_clear: bool,
+    /// `B` confirm: the folder the device dump will copy into.
+    pub pending_dump: Option<std::path::PathBuf>,
     pub should_quit: bool,
     pub show_help: bool,
     pub show_keys: bool,
@@ -1543,6 +1545,9 @@ pub struct App {
     /// every Enter, and so tests can set it directly without env var
     /// gymnastics.
     pub music_dir_cache: Option<std::path::PathBuf>,
+    /// Where `B` dumps the device (`Config::resolve_dump_dir`), read at
+    /// startup like `music_dir_cache` so tests can set it directly.
+    pub dump_dir: Option<std::path::PathBuf>,
     /// Tag-manager overlay state. `Some(_)` while the user is fixing tags
     /// from MusicBrainz; key events route into the overlay's dispatcher
     /// when this is set, similar to `import_overlay`.
@@ -1681,6 +1686,7 @@ impl App {
             removal_queue: Vec::new(),
             pending_removal: None,
             pending_cache_clear: false,
+            pending_dump: None,
             should_quit: false,
             show_help: false,
             show_keys: false,
@@ -1738,6 +1744,7 @@ impl App {
             acoustid_fingerprint: true,
             scan_fingerprint: true,
             music_dir_cache: None, // overwritten below from config
+            dump_dir: None,        // overwritten below from config
             tag_manager: None,
             pending_audio_commands: Vec::new(),
             stems: StemState::default(),
@@ -1755,6 +1762,7 @@ impl App {
         // config-derived fields together. Avoids 4 separate disk reads
         // during App::new() and keeps config plumbing in one place.
         let cfg = crate::config::load();
+        app.dump_dir = cfg.resolve_dump_dir();
         app.album_art_style = cfg
             .album_art_style
             .as_deref()
@@ -6313,6 +6321,37 @@ impl App {
             false,
         );
         let _ = cmd_tx.send(BgCommand::RemoveFromDevice(targets));
+    }
+
+    /// `B` — ask before copying every track off the device into
+    /// `dump_dir` (default `~/zytunes-dump`).
+    pub fn request_device_dump(&mut self) {
+        if self.device.status != DeviceStatus::Connected {
+            self.set_toast("Connect a device first".into(), true);
+            return;
+        }
+        if matches!(self.sync.status, SyncStatus::Running { .. }) {
+            self.set_toast("Wait for the current transfer to finish".into(), true);
+            return;
+        }
+        match self.dump_dir.clone() {
+            Some(dest) => self.pending_dump = Some(dest),
+            None => self.set_toast("Set dump_dir in config.toml".into(), true),
+        }
+    }
+
+    /// Confirmed `B`: start the dump on the worker.
+    pub fn start_device_dump(&mut self, cmd_tx: &mpsc::Sender<BgCommand>) {
+        let Some(dest) = self.pending_dump.take() else {
+            return;
+        };
+        self.sync.log.clear();
+        self.sync.status = SyncStatus::Running {
+            current: 0,
+            total: 0,
+        };
+        self.sync.current_track = "Listing tracks on the device...".into();
+        let _ = cmd_tx.send(BgCommand::DumpDevice { dest });
     }
 
     pub fn execute_sync(&mut self, cmd_tx: &mpsc::Sender<BgCommand>) {

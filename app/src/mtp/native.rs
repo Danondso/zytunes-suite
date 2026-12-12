@@ -19,7 +19,7 @@ use zune_mtp::session::{parse_object_prop_list, ObjectInfo, PropListElement};
 use zune_mtp::{MtpError, MtpSession, MtpzKeys};
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Extension trait to convert MtpError results to [`DeviceError`] results at
 /// the DeviceSession boundary. Classification happens here: the transport
@@ -468,14 +468,13 @@ impl NativeSession {
         for handle in handles {
             let info = match self.session.get_object_info(handle) {
                 Ok(info) => info,
+                // A dead pipe would fail every remaining handle, one
+                // timeout each.
+                Err(e) if e.is_device_gone() => return Err(e).mtp_err(),
                 Err(_) => continue,
             };
 
-            let full_name = if prefix.is_empty() {
-                info.filename.clone()
-            } else {
-                format!("{}/{}", prefix, info.filename)
-            };
+            let full_name = child_path(prefix, &info.filename);
 
             let format_str = if info.object_format == ASSOCIATION_FORMAT {
                 "Association".to_string()
@@ -1500,6 +1499,39 @@ impl DeviceSession for NativeSession {
         Ok(tracks)
     }
 
+    fn collect_exportable_tracks(&mut self, path: &str) -> Result<Vec<DeviceEntry>, DeviceError> {
+        // Always a fresh handle walk: ZMDB entries carry titles rather than
+        // file names and often no handle, and the track cache can be stale.
+        let parent = self.resolve_path(path)?;
+        self.log_msg(&format!("Listing {path} on the device..."));
+        let mut entries = Vec::new();
+        self.list_recursive(parent, "", &mut entries)?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| !e.is_dir() && crate::dirlib::is_audio_file(Path::new(&e.name)))
+            .collect())
+    }
+
+    fn export_track(&mut self, entry: &DeviceEntry, dest: &Path) -> Result<(), DeviceError> {
+        let handle = u32::try_from(entry.object_id)
+            .ok()
+            .filter(|&h| h != 0)
+            .ok_or_else(|| format!("{} has no object handle", entry.name))?;
+        let info = self.session.get_object_info(handle).mtp_err()?;
+        let bytes = self.session.get_object(handle).mtp_err()?;
+        if bytes.len() as u64 != u64::from(info.compressed_size) {
+            return Err(format!(
+                "{}: got {} of {} bytes from the device",
+                entry.name,
+                bytes.len(),
+                info.compressed_size
+            )
+            .into());
+        }
+        std::fs::write(dest, &bytes)
+            .map_err(|e| format!("Cannot write {}: {e}", dest.display()).into())
+    }
+
     fn get_storage_info(&mut self) -> Result<(u64, u64), DeviceError> {
         self.session.get_storage_info(self.storage_id).mtp_err()
     }
@@ -2165,6 +2197,18 @@ fn object_info_to_entry(handle: u32, info: &ObjectInfo) -> DeviceEntry {
 }
 
 /// Map MTP object format codes to human-readable names.
+/// `prefix/filename` for the handle walk. MTP file names may contain `/`
+/// (the Zune keeps medley titles like `08 Mad Ruth/The Babe.mp3`), which
+/// would read as extra folders, so it becomes `_`.
+fn child_path(prefix: &str, filename: &str) -> String {
+    let filename = filename.replace('/', "_");
+    if prefix.is_empty() {
+        filename
+    } else {
+        format!("{prefix}/{filename}")
+    }
+}
+
 fn format_name(format: u16) -> String {
     match format {
         0x3001 => "Association".to_string(),
@@ -2635,6 +2679,15 @@ mod tests {
         assert_eq!(format_name(0x3009), "MP3");
         assert_eq!(format_name(0xB901), "WMA");
         assert_eq!(format_name(0xB903), "AAC");
+    }
+
+    #[test]
+    fn child_path_keeps_a_slash_in_a_file_name_out_of_the_folders() {
+        assert_eq!(
+            child_path("Artist/Album", "08 Mad Ruth/The Babe.mp3"),
+            "Artist/Album/08 Mad Ruth_The Babe.mp3"
+        );
+        assert_eq!(child_path("", "Music"), "Music");
     }
 
     #[test]

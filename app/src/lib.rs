@@ -11,6 +11,7 @@ pub mod cache;
 pub mod cd;
 pub mod device;
 pub mod dirlib;
+pub mod dump;
 pub mod fingerprint;
 pub mod genre_norm;
 pub mod library;

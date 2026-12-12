@@ -75,6 +75,17 @@ impl GogearSession {
         }
     }
 
+    /// Where `collect_all_tracks` walks: `MUSIC/`, or the whole volume on a
+    /// player that has none.
+    fn export_root(&self) -> PathBuf {
+        let music = self.music_dir();
+        if music.is_dir() {
+            music
+        } else {
+            self.mount.clone()
+        }
+    }
+
     fn lookup_on_disk(&self, device_path: &str) -> Option<PathBuf> {
         let key = Self::display_key(device_path);
         if has_parent_dir(&key) {
@@ -299,6 +310,43 @@ impl DeviceSession for GogearSession {
         Ok(())
     }
 
+    fn collect_exportable_tracks(&mut self, _path: &str) -> Result<Vec<DeviceEntry>, DeviceError> {
+        // Named by the file's real path under the music folder rather than
+        // the tag-built display path: two files with the same tags share a
+        // display path, and the export would copy one of them twice.
+        let root = self.export_root();
+        let mut files = Vec::new();
+        walk_audio(&root, &mut files);
+        Ok(files
+            .into_iter()
+            .filter_map(|path| {
+                let rel = path.strip_prefix(&root).ok()?;
+                let name = rel.to_string_lossy().replace('\\', "/");
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let format = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_uppercase())
+                    .unwrap_or_default();
+                Some(DeviceEntry {
+                    format,
+                    size,
+                    name,
+                    ..Default::default()
+                })
+            })
+            .collect())
+    }
+
+    fn export_track(&mut self, entry: &DeviceEntry, dest: &Path) -> Result<(), DeviceError> {
+        if has_parent_dir(&entry.name) {
+            return Err(format!("Refusing to read outside the device: {}", entry.name).into());
+        }
+        let src = self.export_root().join(&entry.name);
+        std::fs::copy(&src, dest)
+            .map(|_| ())
+            .map_err(|e| format!("Cannot copy {}: {e}", src.display()).into())
+    }
+
     fn rm_by_id(&mut self, object_id: u32) -> Result<(), DeviceError> {
         let found = self.by_display.iter().find_map(|(_, p)| {
             let meta = std::fs::metadata(p).ok()?;
@@ -386,12 +434,7 @@ impl DeviceSession for GogearSession {
     fn collect_all_tracks(&mut self, _path: &str) -> Result<Vec<DeviceEntry>, DeviceError> {
         self.by_display.clear();
         let mut files = Vec::new();
-        let music = self.music_dir();
-        if music.is_dir() {
-            walk_audio(&music, &mut files);
-        } else {
-            walk_audio(&self.mount, &mut files);
-        }
+        walk_audio(&self.export_root(), &mut files);
         let mut entries = Vec::new();
         for path in files {
             let (artist, album, title, track_number, duration_ms) = tags_for(&path);

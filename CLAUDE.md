@@ -5,7 +5,7 @@
 ```bash
 cargo build                   # app crate (default-members = app): CLI + TUI
 cargo build --workspace       # all crates, incl. zytunes-stream
-cargo run -- <command>        # CLI: ls, push, rm, sync, library, photo-sync, video-sync, help
+cargo run -- <command>        # CLI: ls, push, rm, dump, sync, library, photo-sync, video-sync, help
 cargo run --bin zytunes-tui   # TUI
 cargo test                    # app crate; --workspace for all, -p zune-mtp / -p ipod-db for one
 cargo fmt && cargo clippy -- -D warnings

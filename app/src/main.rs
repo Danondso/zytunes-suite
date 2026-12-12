@@ -112,6 +112,10 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             cmd_rm(&args[2..])
         }
+        "dump" => match args.get(2) {
+            Some(dest) if args.len() == 3 => cmd_dump(dest),
+            _ => Err("Usage: zytunes dump <local-directory>".into()),
+        },
         "library" => cmd_library(args.get(2).map(|s| s.as_str())),
         "sync" => {
             let (q_flag, rest) = take_transcode_quality_flag(&args[2..])?;
@@ -154,6 +158,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("  ls [path]              List device contents (default: /)");
             println!("  push [--quality <q>] <files...>   Push music files to the device");
             println!("  rm <device-paths...>   Remove files/folders from the device");
+            println!("  dump <dir>             Copy all music off the device into <dir>");
             println!("  sync [--quality <q>] <type> <name>  Sync music to the device");
             println!("  photo-sync [dir]       Sync photos to the Zune");
             println!("  video-sync [dir]       Sync videos to the Zune");
@@ -187,6 +192,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("  zytunes video-sync ~/Videos/zune");
             println!("  zytunes ls /Music");
             println!("  zytunes rm \"/Music/Artist/Album\"");
+            println!("  zytunes dump ~/zune-backup");
             println!("\nDiagnostics:");
             println!("  probe props [format]   List MTP properties the Zune advertises");
             println!(
@@ -459,6 +465,57 @@ fn cmd_ls(path: &str) -> Result<(), String> {
     }
     println!("\n{} entries", entries.len());
 
+    Ok(())
+}
+
+/// Copy every track off the connected device into `dest`, as
+/// `Artist/Album/file`. Re-running skips files already copied.
+fn cmd_dump(dest: &str) -> Result<(), String> {
+    use zytunes::dump::{dump_tracks, DumpStatus};
+
+    let dest = Path::new(dest);
+    std::fs::create_dir_all(dest).map_err(|e| format!("Cannot create {}: {e}", dest.display()))?;
+
+    let (mut session, caps, _detected) = connect()?;
+    println!();
+    let tracks = session.collect_exportable_tracks(caps.music_root)?;
+    if tracks.is_empty() {
+        println!("No tracks on the device.");
+        return Ok(());
+    }
+    println!("{} tracks on the device\n", tracks.len());
+
+    let summary = dump_tracks(session.as_mut(), &tracks, dest, &mut |e| {
+        let what = match e.status {
+            DumpStatus::Copied => "copied",
+            DumpStatus::AlreadyThere => "already there",
+            DumpStatus::Failed => "FAILED",
+        };
+        let detail = match (e.dest, e.error) {
+            (_, Some(err)) => format!(": {err}"),
+            (Some(d), None) => format!(" -> {}", d.strip_prefix(dest).unwrap_or(d).display()),
+            (None, None) => String::new(),
+        };
+        println!("[{}/{}] {what} {}{detail}", e.index, e.total, e.entry.name);
+        std::ops::ControlFlow::Continue(())
+    });
+
+    println!(
+        "\n{} copied, {} already there, {} failed",
+        summary.copied,
+        summary.already_there,
+        summary.failed.len()
+    );
+    if let Some(reason) = summary.aborted {
+        return Err(format!(
+            "The device stopped responding ({reason}); {} tracks were not tried. \
+             Replug it and run dump again to continue.",
+            summary.not_tried
+        ));
+    }
+    if !summary.failed.is_empty() {
+        return Err(format!("{} tracks failed", summary.failed.len()));
+    }
     Ok(())
 }
 

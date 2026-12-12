@@ -8,6 +8,7 @@ pub use gogear_session::GogearSession;
 pub use ipod_session::IpodSession;
 pub use native::NativeSession;
 use parse::DeviceEntry;
+use std::path::Path;
 
 /// Pre-parsed metadata for a track being imported, lifted from the library so
 /// the device session doesn't have to re-read the audio file with lofty.
@@ -139,6 +140,23 @@ pub trait DeviceSession {
     /// would be meaningless to browse. Callers must not assume a shared
     /// shape.
     fn collect_all_tracks(&mut self, path: &str) -> Result<Vec<DeviceEntry>, DeviceError>;
+    /// Collect the tracks under `path` for copying off the device: every
+    /// entry carries an `object_id` that [`export_track`](Self::export_track)
+    /// accepts, and its name is `Artist/Album/file.ext` (or deeper, as the
+    /// device lays it out). Defaults to [`collect_all_tracks`](Self::collect_all_tracks);
+    /// the Zune overrides it because its cached and ZMDB entries can lack
+    /// object handles.
+    fn collect_exportable_tracks(&mut self, path: &str) -> Result<Vec<DeviceEntry>, DeviceError> {
+        self.collect_all_tracks(path)
+    }
+    /// Copy one track's file, byte for byte as the device stores it, to
+    /// `dest` (created or truncated). `entry` comes from
+    /// [`collect_exportable_tracks`](Self::collect_exportable_tracks).
+    fn export_track(&mut self, _entry: &DeviceEntry, _dest: &Path) -> Result<(), DeviceError> {
+        Err(DeviceError::Unsupported(
+            "Copying tracks off this device is not supported".into(),
+        ))
+    }
     /// Save the device's sync progress to a local cache file.
     /// Called after a successful sync session. Default is a no-op.
     fn save_sync_progress(&mut self) {}
