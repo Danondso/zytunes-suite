@@ -101,6 +101,24 @@ impl App {
                     failed > 0,
                 );
             }
+            BgEvent::DumpComplete {
+                copied,
+                already_there,
+                failed,
+                cancelled,
+                error,
+            } => {
+                self.sync.status = SyncStatus::Idle;
+                self.sync.current_track.clear();
+                let counts =
+                    format!("{copied} copied, {already_there} already there, {failed} failed");
+                let (msg, is_error) = match error {
+                    Some(e) => (format!("Dump stopped ({counts}): {e}"), true),
+                    None if cancelled => (format!("Dump cancelled: {counts}"), false),
+                    None => (format!("Dump done: {counts}"), failed > 0),
+                };
+                self.set_toast(msg, is_error);
+            }
             BgEvent::StorageUpdated(storage) => {
                 if self.device.ignore_session_events {
                     return;

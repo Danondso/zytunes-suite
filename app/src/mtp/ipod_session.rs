@@ -297,6 +297,21 @@ impl DeviceSession for IpodSession {
         self.remove_track_by_dbid(dbid)
     }
 
+    fn export_track(
+        &mut self,
+        entry: &DeviceEntry,
+        dest: &std::path::Path,
+    ) -> Result<(), DeviceError> {
+        let track = self
+            .db
+            .find_track(entry.object_id)
+            .ok_or_else(|| format!("{} is not in the iPod database", entry.name))?;
+        let src = ipod_db::fs::real_path(self.mount(), &track.ipod_path);
+        std::fs::copy(&src, dest)
+            .map(|_| ())
+            .map_err(|e| format!("Cannot copy {}: {e}", src.display()).into())
+    }
+
     fn rm_by_id(&mut self, object_id: u32) -> Result<(), DeviceError> {
         // The TUI truncates our u64 dbid to u32 when calling rm_by_id.
         // Match on the low 32 bits.
