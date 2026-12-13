@@ -32,13 +32,26 @@ pub(crate) fn write_sine_wav(path: &Path, seconds: u32) {
 /// stereo paths. Changing this function invalidates those pinned answers.
 pub(crate) fn write_tune_wav(path: &Path, seconds: u32) {
     // Semitone offsets from A3 (220 Hz) for an eight-note phrase.
-    const MELODY: [i32; 8] = [0, 3, 7, 12, 10, 7, 5, 3];
+    write_melody_wav(path, seconds, 0.25, [0, 3, 7, 12, 10, 7, 5, 3]);
+}
+
+/// [`write_tune_wav`] with other notes over the same beat and bass: to
+/// Chromaprint, neither the same song nor clearly another.
+pub(crate) fn write_tune_variation_wav(path: &Path, seconds: u32) {
+    write_melody_wav(path, seconds, 0.25, [1, 11, 6, 2, 8, 13, 4, 9]);
+}
+
+/// Other notes at another tempo: another song to Chromaprint.
+pub(crate) fn write_other_tune_wav(path: &Path, seconds: u32) {
+    write_melody_wav(path, seconds, 0.6, [1, 11, 6, 2, 8, 13, 4, 9]);
+}
+
+fn write_melody_wav(path: &Path, seconds: u32, note_len: f64, melody: [i32; 8]) {
     write_pcm_wav(path, seconds, 2, |frame, sample_rate, channel| {
         let t = f64::from(frame) / f64::from(sample_rate);
-        let note_len = 0.25;
         let idx = (t / note_len) as usize;
         let in_note = t - idx as f64 * note_len;
-        let semis = MELODY[idx % MELODY.len()] + if channel == 1 { 7 } else { 0 };
+        let semis = melody[idx % melody.len()] + if channel == 1 { 7 } else { 0 };
         let f = 220.0 * 2f64.powf(f64::from(semis) / 12.0);
         let env = (-in_note * 6.0).exp();
         let tau = std::f64::consts::TAU;

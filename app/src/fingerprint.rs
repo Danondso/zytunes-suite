@@ -87,6 +87,89 @@ pub fn compute_fingerprint(path: &Path) -> Option<String> {
 }
 
 fn compute_fingerprint_inner(path: &Path) -> Option<String> {
+    let raw = decode(path, Extent::FingerprintOnly)?.fingerprint;
+    if raw.is_empty() {
+        return None;
+    }
+    let compressed = FingerprintCompressor::from(&Configuration::preset_test2()).compress(&raw);
+    Some(URL_SAFE_NO_PAD.encode(compressed))
+}
+
+/// What decoding one file to its end showed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodedAudio {
+    /// The uncompressed Chromaprint of the first `FINGERPRINT_SECONDS`.
+    /// Unlike the encoded string, two of these can be compared for
+    /// likeness ([`similarity`]): two encodes of one recording never give
+    /// the same string.
+    pub fingerprint: Vec<u32>,
+    /// Audio that really came out of the decoder, which is less than the
+    /// header says for a file cut short.
+    pub decoded_ms: u64,
+    /// symphonia's short codec name (`flac`, `alac`, `mp3`, `pcm_s16le`).
+    /// Tells ALAC from AAC, which share the `.m4a` extension.
+    pub codec: &'static str,
+    pub sample_rate: u32,
+    pub bit_depth: Option<u32>,
+    pub packets: u64,
+    /// Packets the decoder rejected.
+    pub bad_packets: u64,
+    /// The container could not be read to its end.
+    pub read_error: bool,
+}
+
+/// Decode all of `path`. `None` when there is no decoder for it (WMA,
+/// Opus) or nothing in it decodes. Panic-isolated like
+/// [`compute_fingerprint`].
+pub fn decode_fully(path: &Path) -> Option<DecodedAudio> {
+    let path = path.to_path_buf();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        decode(&path, Extent::WholeFile)
+    }))
+    .ok()
+    .flatten()
+}
+
+/// How alike two fingerprints are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Similarity {
+    /// Share of the longer fingerprint that lines up with the other, 0 to 1.
+    pub coverage: f64,
+    /// Mean differing bits (of 32) over the part that lines up. Lower is
+    /// closer.
+    pub bit_error: f64,
+}
+
+/// Compare two raw fingerprints. `None` when either is empty or nothing
+/// lines up.
+pub fn similarity(a: &[u32], b: &[u32]) -> Option<Similarity> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let segments =
+        rusty_chromaprint::match_fingerprints(a, b, &Configuration::preset_test2()).ok()?;
+    let matched: usize = segments.iter().map(|s| s.items_count).sum();
+    if matched == 0 {
+        return None;
+    }
+    let weighted: f64 = segments
+        .iter()
+        .map(|s| s.score * s.items_count as f64)
+        .sum();
+    Some(Similarity {
+        coverage: (matched as f64 / a.len().max(b.len()) as f64).min(1.0),
+        bit_error: weighted / matched as f64,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// Stop once the fingerprint has all the audio it uses.
+    FingerprintOnly,
+    WholeFile,
+}
+
+fn decode(path: &Path, extent: Extent) -> Option<DecodedAudio> {
     let config = Configuration::preset_test2();
 
     let file = std::fs::File::open(path).ok()?;
@@ -116,6 +199,11 @@ fn compute_fingerprint_inner(path: &Path) -> Option<String> {
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(codec_params, &AudioDecoderOptions::default().gapless(false))
         .ok()?;
+    let mut out = DecodedAudio {
+        codec: decoder.codec_info().short_name,
+        bit_depth: codec_params.bits_per_sample,
+        ..Default::default()
+    };
 
     // Initialise chromaprint lazily from the first decoded packet's spec, not
     // from `codec_params`. AAC tracks sometimes advertise stereo in container
@@ -125,18 +213,32 @@ fn compute_fingerprint_inner(path: &Path) -> Option<String> {
     let mut fp: Option<Fingerprinter> = None;
     let mut max_samples: u64 = 0;
     let mut samples_seen: u64 = 0;
+    let mut frames: u64 = 0;
     let mut samples: Vec<i16> = Vec::new();
 
     // End of stream (`Ok(None)`) and any read error both end the decode:
     // fingerprinting is best-effort over whatever audio was readable.
-    while let Ok(Some(packet)) = format.next_packet() {
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(_) => {
+                out.read_error = true;
+                break;
+            }
+        };
         if packet.track_id != track_id {
             continue;
         }
+        out.packets += 1;
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
-            Err(_) => continue,
+            Err(_) => {
+                out.bad_packets += 1;
+                continue;
+            }
         };
+        frames += decoded.frames() as u64;
 
         if fp.is_none() {
             let spec = decoded.spec();
@@ -147,33 +249,33 @@ fn compute_fingerprint_inner(path: &Path) -> Option<String> {
             let mut new_fp = Fingerprinter::new(&config);
             new_fp.start(spec.rate(), channels).ok()?;
             fp = Some(new_fp);
+            out.sample_rate = spec.rate();
             max_samples = u64::from(spec.rate()) * u64::from(channels) * FINGERPRINT_SECONDS;
         }
 
-        // Resizes `samples` to this packet's frame count, so variable-size
-        // packets (M4A) never overrun or leave stale samples behind.
-        decoded.copy_to_vec_interleaved(&mut samples);
-        if samples.is_empty() {
-            continue;
+        // Past the fingerprint's window only the length is still of interest.
+        if samples_seen < max_samples {
+            // Resizes `samples` to this packet's frame count, so variable-size
+            // packets (M4A) never overrun or leave stale samples behind.
+            decoded.copy_to_vec_interleaved(&mut samples);
+            if samples.is_empty() {
+                continue;
+            }
+            fp.as_mut()
+                .expect("fingerprinter initialised above")
+                .consume(&samples);
+            samples_seen += samples.len() as u64;
         }
-        fp.as_mut()
-            .expect("fingerprinter initialised above")
-            .consume(&samples);
-        samples_seen += samples.len() as u64;
-        if samples_seen >= max_samples {
+        if samples_seen >= max_samples && extent == Extent::FingerprintOnly {
             break;
         }
     }
 
     let mut fp = fp?;
     fp.finish();
-    let raw = fp.fingerprint();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let compressed = FingerprintCompressor::from(&config).compress(raw);
-    Some(URL_SAFE_NO_PAD.encode(compressed))
+    out.fingerprint = fp.fingerprint().to_vec();
+    out.decoded_ms = frames * 1000 / u64::from(out.sample_rate.max(1));
+    Some(out)
 }
 
 /// Read an embedded fingerprint if present, else compute one from the audio.
