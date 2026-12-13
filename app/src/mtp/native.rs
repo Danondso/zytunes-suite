@@ -544,6 +544,55 @@ impl NativeSession {
         Ok(stem_match)
     }
 
+    /// The handle of the track at `path` (`/Music/Artist/Album/name`), where
+    /// `name` is a file name or, from ZMDB, a title without extension or
+    /// track number. Unlike [`Self::resolve_path`], whose fuzzy fallback
+    /// takes `03 Crazy Love.mp3` for `Love`, this is exact: folders by
+    /// name, the file by name, stem, or stem after a leading track number,
+    /// and an error when more than one file fits. The caller deletes what
+    /// it returns.
+    fn resolve_track_exactly(&mut self, path: &str) -> Result<u32, DeviceError> {
+        let not_found = || -> DeviceError { format!("Path not found: {path}").into() };
+        let mut parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let name = parts.pop().ok_or_else(not_found)?;
+        let mut parent = MTP_ROOT;
+        for folder in parts {
+            let handles = self
+                .session
+                .get_object_handles(self.storage_id, parent)
+                .mtp_err()?;
+            parent = handles
+                .into_iter()
+                .find(|h| {
+                    self.session
+                        .get_object_info(*h)
+                        .is_ok_and(|i| i.filename == folder)
+                })
+                .ok_or_else(not_found)?;
+        }
+        let handles = self
+            .session
+            .get_object_handles(self.storage_id, parent)
+            .mtp_err()?;
+        let mut fits = Vec::new();
+        for handle in handles {
+            let Ok(info) = self.session.get_object_info(handle) else {
+                continue;
+            };
+            if info.filename == name {
+                return Ok(handle);
+            }
+            if file_is_titled(&info.filename, name) {
+                fits.push(handle);
+            }
+        }
+        match fits[..] {
+            [one] => Ok(one),
+            [] => Err(not_found()),
+            _ => Err(format!("{} files could be {path}", fits.len()).into()),
+        }
+    }
+
     /// Find an existing folder by name under `parent`, or create it.
     fn find_or_create_folder(&mut self, parent: u32, name: &str) -> Result<u32, DeviceError> {
         if let Some(h) = self.find_object(parent, name)? {
@@ -1305,7 +1354,8 @@ impl DeviceSession for NativeSession {
     }
 
     fn object_id_of(&mut self, device_path: &str) -> Result<Option<u64>, DeviceError> {
-        self.resolve_path(device_path).map(|h| Some(u64::from(h)))
+        self.resolve_track_exactly(device_path)
+            .map(|h| Some(u64::from(h)))
     }
 
     fn rm_by_id(&mut self, object_id: u32) -> Result<(), DeviceError> {
@@ -2519,9 +2569,50 @@ fn modern_vendor_ops_supported(plain: bool, firmware_version: Option<&str>) -> b
     }
 }
 
+/// Whether the file `filename` is the track titled `title`: its stem is
+/// the title, or the title after a leading track number (`03 Love`,
+/// `03 - Love`, `1-03. Love`). `03 Crazy Love` is not `Love`.
+fn file_is_titled(filename: &str, title: &str) -> bool {
+    let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    if stem == title {
+        return true;
+    }
+    let Some((number, rest)) = stem.split_once(' ') else {
+        return false;
+    };
+    let is_number = !number.is_empty()
+        && number.chars().any(|c| c.is_ascii_digit())
+        && number
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == '.');
+    is_number && rest.trim_start_matches("- ") == title
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_only_the_track_its_whole_name_says() {
+        for name in [
+            "Love.mp3",
+            "03 Love.mp3",
+            "03 - Love.wma",
+            "1-03. Love.m4a",
+            "Love",
+        ] {
+            assert!(file_is_titled(name, "Love"), "{name}");
+        }
+        for name in [
+            "03 Crazy Love.mp3",
+            "Lovely.mp3",
+            "Love (Live).mp3",
+            "A Love.mp3",
+        ] {
+            assert!(!file_is_titled(name, "Love"), "{name}");
+        }
+        assert!(file_is_titled("01 Mr. Brightside.mp3", "Mr. Brightside"));
+    }
 
     fn sample_library() -> DeviceLibrary {
         let mut artists = HashMap::new();

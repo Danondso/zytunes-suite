@@ -66,8 +66,9 @@ fn spawn_inbox_fingerprints(
 /// A copy already on the device that a sync replaces.
 #[derive(Debug, Clone, PartialEq)]
 enum OldCopy {
-    /// Removed by object ID, which no upload can take over.
-    Id { path: String, id: u32 },
+    /// Removed by object ID, which no upload can take over. Kept whole:
+    /// iPod IDs are 64-bit, and copies of one track share a path.
+    Id { path: String, id: u64 },
     /// Removed by path: the backend never uploads onto a path that is in
     /// use, so the path stays the old copy's.
     Path(String),
@@ -84,24 +85,24 @@ fn pin_old_copies(
 ) -> Result<Vec<OldCopy>, DeviceError> {
     let mut pinned: Vec<OldCopy> = Vec::new();
     for (path, oid) in targets {
-        let copy = match u32::try_from(*oid) {
-            Ok(id) if id > 0 => OldCopy::Id {
-                path: path.clone(),
-                id,
-            },
-            _ => match s.object_id_of(path) {
+        let copy = match *oid {
+            0 => match s.object_id_of(path) {
                 Ok(Some(id)) => OldCopy::Id {
                     path: path.clone(),
-                    id: id as u32,
+                    id,
                 },
                 Ok(None) => OldCopy::Path(path.clone()),
                 Err(e) if is_device_gone(&e) => return Err(e),
                 Err(e) => {
                     let _ = event_tx.send(BgEvent::SyncMessage(format!(
-                        "  {path} is no longer on the device ({e})"
+                        "  Could not pin down {path} on the device ({e}); it is left as it is"
                     )));
                     continue;
                 }
+            },
+            id => OldCopy::Id {
+                path: path.clone(),
+                id,
             },
         };
         let duplicate = pinned.iter().any(|p| match (p, &copy) {
@@ -134,8 +135,9 @@ fn remove_old_copies(
     let mut removed = Vec::new();
     for copy in old {
         let (path, result) = match copy {
-            OldCopy::Id { id, .. } if u64::from(*id) == new_id => continue,
-            OldCopy::Id { path, id } => (path, s.rm_by_id(*id)),
+            OldCopy::Id { id, .. } if *id == new_id => continue,
+            // `rm_by_id` takes the low 32 bits; the iPod matches on them.
+            OldCopy::Id { path, id } => (path, s.rm_by_id(*id as u32)),
             OldCopy::Path(path) => (path, s.rm(path)),
         };
         match result {
@@ -3989,6 +3991,24 @@ mod tests {
             let old = pin_old_copies(&mut device, &[target("/Music/A/B/Song.mp3", 7)], &tx);
             let (removed, _) = remove_old_copies(&mut device, &old.unwrap(), 7, &tx);
             assert!(removed.is_empty() && device.removed.is_empty());
+        }
+
+        #[test]
+        fn ipod_copies_are_removed_by_their_whole_ids() {
+            // iPod dbids do not fit in 32 bits. Each copy of a track has
+            // the same tag-built path, so falling back to the path would
+            // remove one of them, and not knowably the right one.
+            let (tx, _rx) = mpsc::channel();
+            let mut device = Device {
+                no_ids: true,
+                ..Default::default()
+            };
+            let (a, b, new) = (0x1_0000_0005, 0x2_0000_0006, 0x3_0000_0007);
+            let targets = [target("A/B/Song", a), target("A/B/Song", b)];
+            let old = pin_old_copies(&mut device, &targets, &tx).unwrap();
+            assert_eq!(old.len(), 2);
+            remove_old_copies(&mut device, &old, new, &tx);
+            assert_eq!(device.removed, ["#5", "#6"]);
         }
 
         #[test]
