@@ -46,6 +46,9 @@ arboard = { version = "3", default-features = false }
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 sha1 = "0.11"
 discid = "0.7"
+# Copies set aside by the Duplicates screen are deleted to the system
+# trash, never unlinked, so they can still be recovered from it.
+trash = "5.4"
 
 [features]
 # Exposes the TUI modules through the lib crate so integration tests can

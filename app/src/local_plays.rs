@@ -147,6 +147,19 @@ impl LocalPlays {
         entry.last_played_at_ms = now_ms;
     }
 
+    /// `old`'s plays and skips count for `new` from now on: `old` was a
+    /// second copy of it, and is gone. The device baselines stay `new`'s,
+    /// since they track that file's counters on each device.
+    pub fn fold_into(&mut self, old: u64, new: u64) {
+        let Some(gone) = self.tracks.remove(&old) else {
+            return;
+        };
+        let entry = self.tracks.entry(new).or_default();
+        entry.play_count = entry.play_count.saturating_add(gone.play_count);
+        entry.skip_count = entry.skip_count.saturating_add(gone.skip_count);
+        entry.last_played_at_ms = entry.last_played_at_ms.max(gone.last_played_at_ms);
+    }
+
     /// Record a TUI skip: pre-threshold abandonment via next/prev/stop.
     /// Does not touch `last_played_at_ms` — a skip isn't a "play."
     pub fn record_skip(&mut self, track_id: u64) {
@@ -705,5 +718,23 @@ mod tests {
             save_msgs.iter().any(|m| m.contains("local-plays")),
             "save_to must route I/O errors through the stored logger, got: {save_msgs:?}"
         );
+    }
+
+    #[test]
+    fn folding_a_copy_adds_its_plays_to_the_kept_one() {
+        let mut plays = LocalPlays::new();
+        plays.record_play(1, 500);
+        plays.record_play(1, 900);
+        plays.record_skip(1);
+        plays.record_play(2, 700);
+        plays.fold_into(1, 2);
+        assert!(plays.get(1).is_none());
+        let kept = plays.get(2).unwrap();
+        assert_eq!(
+            (kept.play_count, kept.skip_count, kept.last_played_at_ms),
+            (3, 1, 900)
+        );
+        plays.fold_into(1, 2);
+        assert_eq!(plays.get(2).unwrap().play_count, 3, "nothing left to fold");
     }
 }

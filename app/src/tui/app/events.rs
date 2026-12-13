@@ -191,9 +191,7 @@ impl App {
             BgEvent::DuplicatesFound { gen, report } => self.on_duplicates_found(gen, report),
             BgEvent::DuplicatesListed(result) => self.on_dedupe_listed(result),
             BgEvent::DuplicatesMoveProgress { done } => self.on_dedupe_move_progress(done),
-            BgEvent::DuplicatesMoved { restoring, result } => {
-                self.on_dedupe_done(restoring, result)
-            }
+            BgEvent::DuplicatesMoved { kind, result } => self.on_dedupe_done(kind, result),
             BgEvent::StemEngineProgress(line) => {
                 self.sync.log.push(format!("[stems] {line}"));
             }

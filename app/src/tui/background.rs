@@ -99,15 +99,18 @@ fn finish_dedupe(
     let log: zytunes::cache::Logger = Arc::new(move |msg: &str| {
         let _ = log_tx.send(BgEvent::SyncMessage(msg.to_string()));
     });
-    let (paths, vacated) = outcome.library_paths(std::path::Path::new(music_dir));
-    let library = zytunes::dirlib::DirectoryLibrary::reread_paths_after(
-        music_dir,
-        &paths,
-        &vacated,
-        fingerprint,
-        &log,
-    )
-    .map(|l| Box::new(l) as Box<dyn zytunes::library::MusicLibrary + Send>);
+    // A delete moves nothing in the library: no reread of its cache.
+    let library = (!outcome.moves.is_empty()).then(|| {
+        let (paths, vacated) = outcome.library_paths(std::path::Path::new(music_dir));
+        zytunes::dirlib::DirectoryLibrary::reread_paths_after(
+            music_dir,
+            &paths,
+            &vacated,
+            fingerprint,
+            &log,
+        )
+        .map(|l| Box::new(l) as Box<dyn zytunes::library::MusicLibrary + Send>)
+    });
     Ok(Box::new(DedupeDone {
         listed: store.list(),
         outcome,
@@ -533,14 +536,23 @@ use zytunes::{
     transcode_paths_parallel, will_transcode, Mp3Quality,
 };
 
-/// What a set-aside or restore run left behind, for the app.
+/// Which Duplicates-screen run finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupeRun {
+    SetAside,
+    Restore,
+    /// Set-aside copies sent to the system trash.
+    Delete,
+}
+
+/// What a set-aside, restore or delete run left behind, for the app.
 pub struct DedupeDone {
     pub outcome: zytunes::dedupe::Outcome,
     pub playlists: zytunes::playlist_store::PlaylistStore,
     /// The duplicates folder afterwards.
     pub listed: Result<Vec<zytunes::dedupe::SetAside>, String>,
-    /// The library reread at the paths that changed.
-    pub library: Result<Box<dyn zytunes::library::MusicLibrary + Send>, String>,
+    /// The library reread at the paths that changed; `None` when none did.
+    pub library: Option<Result<Box<dyn zytunes::library::MusicLibrary + Send>, String>>,
 }
 
 impl std::fmt::Debug for DedupeDone {
@@ -614,6 +626,12 @@ pub enum BgCommand {
         dir: std::path::PathBuf,
         fingerprint: bool,
         cancel: Arc<AtomicBool>,
+    },
+    /// Send set-aside entries to the system trash (`DuplicatesMoved`).
+    DedupeDelete {
+        ids: Vec<u64>,
+        music_dir: String,
+        dir: std::path::PathBuf,
     },
     /// Put set-aside entries back (`DuplicatesMoved`).
     DedupeRestore {
@@ -922,7 +940,7 @@ pub enum BgEvent {
     },
     /// `Err`: nothing moved.
     DuplicatesMoved {
-        restoring: bool,
+        kind: DedupeRun,
         result: Result<Box<DedupeDone>, String>,
     },
     LibraryLoaded(Result<Box<dyn zytunes::library::MusicLibrary + Send>, String>),
@@ -1916,7 +1934,7 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                         &event_tx,
                     );
                     let _ = event_tx.send(BgEvent::DuplicatesMoved {
-                        restoring: false,
+                        kind: DedupeRun::SetAside,
                         result,
                     });
                 }
@@ -1938,7 +1956,22 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                         &event_tx,
                     );
                     let _ = event_tx.send(BgEvent::DuplicatesMoved {
-                        restoring: true,
+                        kind: DedupeRun::Restore,
+                        result,
+                    });
+                }
+                BgCommand::DedupeDelete {
+                    ids,
+                    music_dir,
+                    dir,
+                } => {
+                    let store = dedupe_store(dir, &music_dir, &event_tx);
+                    let result = store.delete(&ids);
+                    let playlists = zytunes::playlist_store::PlaylistStore::new();
+                    let result =
+                        finish_dedupe(&store, result, playlists, &music_dir, false, &event_tx);
+                    let _ = event_tx.send(BgEvent::DuplicatesMoved {
+                        kind: DedupeRun::Delete,
                         result,
                     });
                 }

@@ -140,6 +140,15 @@ impl TrackIds {
         true
     }
 
+    /// The path registered with `id`, if any. Walks every entry: for a
+    /// handful of lookups, not per track.
+    pub fn path_of(&self, id: u64) -> Option<&str> {
+        self.used.contains(&id).then_some(())?;
+        self.by_path
+            .iter()
+            .find_map(|(path, held)| (*held == id).then_some(path.as_str()))
+    }
+
     /// Drop entries whose path `keep` rejects, freeing their IDs. Only for
     /// files a scan has proved gone: an entry is the only record of a
     /// moved track's ID.

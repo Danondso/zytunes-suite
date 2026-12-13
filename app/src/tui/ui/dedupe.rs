@@ -12,6 +12,7 @@ use super::util::{compute_scroll, truncate};
 use crate::app::{
     format_bytes_compact, App, Aside, DedupeConfirm, DedupeScreen, DedupeTab, Found, FoundRow,
 };
+use crate::background::DedupeRun;
 
 pub(super) fn draw_dedupe(f: &mut Frame, app: &App) {
     let Some(screen) = app.dedupe.as_ref() else {
@@ -99,16 +100,14 @@ pub(super) fn draw_dedupe(f: &mut Frame, app: &App) {
     };
     let line = match (&screen.moving, &screen.note) {
         (Some(m), _) => Line::from(Span::styled(
-            format!(
-                " {} {}/{}…  Esc stops after the current song",
-                if m.restoring {
-                    "Restoring"
-                } else {
-                    "Setting aside"
-                },
-                m.done,
-                m.total
-            ),
+            match m.kind {
+                DedupeRun::SetAside => format!(
+                    " Setting aside {}/{}…  Esc stops after the current song",
+                    m.done, m.total
+                ),
+                DedupeRun::Restore => format!(" Restoring {} copy(ies)…", m.total),
+                DedupeRun::Delete => format!(" Moving {} copy(ies) to the trash…", m.total),
+            },
             t.dim(),
         )),
         (None, Some((note, is_error))) => Line::from(Span::styled(
@@ -134,7 +133,7 @@ fn hint(screen: &DedupeScreen) -> String {
             )
         }
         DedupeTab::SetAside => {
-            " Space tick · p play · r restore · u restore last run · [/] or s artist · Tab · Esc"
+            " Space tick · p play · r restore · u restore last run · x to trash · [/] or s artist · Tab · Esc"
                 .into()
         }
     }
@@ -347,6 +346,21 @@ fn draw_confirm(f: &mut Frame, app: &App, screen: &DedupeScreen, confirm: &Dedup
             lines.push(Line::from(format!(" {}", screen.dir.display())));
             lines.push(Line::from(Span::styled(
                 " Nothing is deleted. The Set aside tab puts them back.",
+                t.modal_dim(),
+            )));
+        }
+        DedupeConfirm::Delete { ids, bytes } => {
+            lines.push(Line::from(format!(
+                " Move {} copy(ies), {}, to the system trash?",
+                ids.len(),
+                format_bytes_compact(*bytes)
+            )));
+            lines.push(Line::from(Span::styled(
+                " They can be got back from the trash until it is emptied.",
+                t.modal_dim(),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Their play counts go to the copies that were kept.",
                 t.modal_dim(),
             )));
         }
