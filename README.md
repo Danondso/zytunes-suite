@@ -257,7 +257,7 @@ Inside the import overlay:
 | `←` / `→` | Found: choose the copy to keep. On a copy, keep that one; on the kept row, step through the copies. The copy kept until then is ticked to set aside; the others are unticked, since they were compared with it and not with the new choice |
 | `]` / `s` | Next artist that holds a second copy; artists with none are passed over, first by their tags, then by their audio. The sidebar follows |
 | `[` | Previous artist that holds a second copy |
-| `p` | Play the highlighted copy (Set aside: the file in the duplicates folder); again to pause and resume. Moving to another copy and pressing `p` switches to it at the same position without a gap (staying paused if paused), to compare close matches by ear. These plays do not count in play stats, and setting aside or restoring stops them |
+| `p` | Play the highlighted copy (Set aside: the file in the duplicates folder); again to pause and resume. Moving to another copy of the same song and pressing `p` switches to it at the same position without a gap (staying paused if paused), to compare close matches by ear; another song starts from the top. These plays do not count in play stats, and setting aside or restoring stops them |
 | `<` / `>` | Seek back / forward 5 seconds |
 | `A` | Compare the whole library |
 | `Enter` | Found: set the ticked copies aside, after a confirm. When the screen is on an artist, a clean run then goes on to the next artist that has copies; a run that left a file behind raises an alert and stays |

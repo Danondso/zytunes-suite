@@ -143,6 +143,35 @@ impl DedupeScreen {
         rows
     }
 
+    /// Whether `a` and `b` are copies of one song: on the Found tab, the
+    /// kept copy and its extras; set aside, the entries of one kept copy
+    /// and that copy.
+    pub fn same_song(&self, a: &Path, b: &Path) -> bool {
+        let found = match &self.found {
+            Found::Ready(songs) => songs
+                .iter()
+                .map(|s| {
+                    let extras = s.song.extras.iter().map(|e| e.copy.path.as_path());
+                    std::iter::once(s.song.keep.path.as_path())
+                        .chain(extras)
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let aside = self.aside_rows();
+        let kept_of = |p: &Path| {
+            aside
+                .iter()
+                .find(|e| e.at == p || e.kept == p)
+                .map(|e| e.kept.as_path())
+        };
+        found
+            .iter()
+            .any(|group| group.contains(&a) && group.contains(&b))
+            || kept_of(a).is_some_and(|k| Some(k) == kept_of(b))
+    }
+
     /// `(copies, bytes)` ticked.
     pub fn ticked_totals(&self) -> (usize, u64) {
         let Found::Ready(songs) = &self.found else {
@@ -616,9 +645,9 @@ impl App {
         }
     }
 
-    /// `p`: play the highlighted copy, or pause and resume it. Moving from
-    /// one copy to another keeps the position, so close matches can be
-    /// heard at the same spot.
+    /// `p`: play the highlighted copy, or pause and resume it. Moving to
+    /// another copy of the same song keeps the position, so close matches
+    /// can be heard at the same spot; another song starts at the top.
     fn preview_highlighted(&mut self) {
         let Some((path, track, quality)) = self.highlighted_file() else {
             return;
@@ -640,8 +669,12 @@ impl App {
         let previewing = self.dedupe.as_ref().and_then(|s| s.previewing.clone());
         // From one copy to another: cut over at the same spot without a
         // gap, paused or not, so the two can be told apart by ear.
+        let same_song = previewing.as_deref().is_some_and(|was| {
+            let screen = self.dedupe.as_ref();
+            screen.is_some_and(|s| s.same_song(was, &path))
+        });
         let switching = match &self.now_playing {
-            Some(np) if previewing.is_some() && playing.map(PathBuf::from) == previewing => {
+            Some(np) if same_song && playing.map(PathBuf::from) == previewing => {
                 Some((np.elapsed_ms, np.state))
             }
             _ => None,
@@ -1595,6 +1628,45 @@ mod tests {
         assert!(app.now_playing.is_none());
         let toast = &app.toast_message.as_ref().unwrap().0;
         assert_eq!(toast, "Cannot play /m/A/B/1.mp3: no decoder");
+    }
+
+    #[test]
+    fn p_on_another_song_starts_it_from_the_top() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app_with_found();
+        press(&mut app, &tx, &[KeyCode::Char('p')]);
+        audio(&mut app);
+        played_to(&mut app, 61_000);
+        // Down to song 2's kept copy.
+        press(
+            &mut app,
+            &tx,
+            &[KeyCode::Down, KeyCode::Down, KeyCode::Down],
+        );
+        press(&mut app, &tx, &[KeyCode::Char('p')]);
+        assert_eq!(audio(&mut app), ["play /m/A/B/2.flac"]);
+        assert_eq!(app.now_playing.as_ref().unwrap().elapsed_ms, 0);
+        // Its own copy carries on from where it is.
+        played_to(&mut app, 9_000);
+        press(&mut app, &tx, &[KeyCode::Down, KeyCode::Char('p')]);
+        assert_eq!(audio(&mut app), ["swap /m/A/B/2.mp3"]);
+    }
+
+    #[test]
+    fn copies_set_aside_for_one_kept_copy_are_one_song() {
+        let mut app = app_with_found();
+        let screen = app.dedupe.as_mut().unwrap();
+        screen.aside = Aside::Ready(vec![
+            entry(0, 5, "/m/X/Y/1.mp3", "/m/X/Y/1.flac"),
+            entry(1, 5, "/m/X/Y/1 (2).mp3", "/m/X/Y/1.flac"),
+            entry(2, 5, "/m/X/Y/2.mp3", "/m/X/Y/2.flac"),
+        ]);
+        let screen = app.dedupe.as_ref().unwrap();
+        let at = |n: &str| Path::new("/Duplicates").join(n);
+        assert!(screen.same_song(&at("X/Y/1.mp3"), &at("X/Y/1 (2).mp3")));
+        assert!(screen.same_song(&at("X/Y/1.mp3"), Path::new("/m/X/Y/1.flac")));
+        assert!(!screen.same_song(&at("X/Y/1.mp3"), &at("X/Y/2.mp3")));
+        assert!(!screen.same_song(Path::new("/m/A/B/1.flac"), Path::new("/m/A/B/2.mp3")));
     }
 
     #[test]
