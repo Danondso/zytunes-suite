@@ -24,8 +24,8 @@ const SAME_BIT_ERROR: f64 = 4.0;
 /// Less alike than this is a different recording, and is not offered.
 const DIFFERENT_COVERAGE: f64 = 0.5;
 
-/// One MP3 bit in this many may be lost before the file counts as damaged.
-/// A decoder routinely rejects the odd first or last packet of a sound file.
+/// One packet in this many may be rejected by the decoder before the file
+/// counts as damaged: the odd first or last packet routinely is.
 const BAD_PACKET_SHARE: u64 = 50;
 
 /// At the same bitrate AAC and Vorbis sound better than MP3. Counting their
@@ -70,6 +70,8 @@ pub struct SongFile {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Doubt {
     CannotDecode,
+    /// It decodes, but is too short to fingerprint, so it was not compared.
+    TooShortToCompare,
     /// The kept copy is damaged too, so neither is known good.
     KeptIsDamaged,
     LengthsDiffer {
@@ -89,6 +91,9 @@ impl fmt::Display for Doubt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Doubt::CannotDecode => write!(f, "cannot be decoded here, so it was not compared"),
+            Doubt::TooShortToCompare => {
+                write!(f, "too short to fingerprint, so it was not compared")
+            }
             Doubt::KeptIsDamaged => write!(f, "the best copy is damaged too"),
             Doubt::LengthsDiffer { kept_ms, extra_ms } => write!(
                 f,
@@ -270,6 +275,12 @@ fn may_be_copies(a: &Track, b: &Track) -> bool {
         || (a.track_number.is_some() && a.track_number == b.track_number)
 }
 
+/// The same title, or the same MusicBrainz recording.
+fn same_song_by_tags(a: &Track, b: &Track) -> bool {
+    let same = |x: &Option<String>, y: &Option<String>| x.is_some() && x == y;
+    same(&a.mb_recording_id, &b.mb_recording_id) || fold(&a.name) == fold(&b.name)
+}
+
 fn examine(track: &Track) -> Option<SongFile> {
     let path = PathBuf::from(track.location.as_deref()?);
     Some(SongFile {
@@ -300,25 +311,8 @@ fn has_cover_art(path: &Path) -> bool {
 /// its own, so two songs sharing a title each keep one.
 fn judge(mut set: Vec<SongFile>, report: &mut Report) {
     while set.len() > 1 {
-        let keep = take_best(&mut set, 0);
-        let (extras, mut others) = split_by_likeness(&keep, set, report);
-        if extras.is_empty() {
-            set = others;
-            continue;
-        }
-        // A file cut short whose header does not say so shows only beside
-        // its longer copies, and only a real copy's length means anything:
-        // a live take of the same name is not what this one should measure.
-        let mut same: Vec<SongFile> = extras.into_iter().map(|e| e.copy).collect();
-        same.push(keep);
-        let longest = same
-            .iter()
-            .filter_map(SongFile::decoded_ms)
-            .max()
-            .unwrap_or(0);
-        let keep = take_best(&mut same, longest);
-        let (extras, unlike) = split_by_likeness(&keep, same, report);
-        others.extend(unlike);
+        let keep = take_best(&mut set);
+        let (extras, others) = split_by_likeness(&keep, set, report);
         if !extras.is_empty() {
             report.songs.push(Song { keep, extras });
         }
@@ -326,9 +320,9 @@ fn judge(mut set: Vec<SongFile>, report: &mut Report) {
     }
 }
 
-fn take_best(set: &mut Vec<SongFile>, longest: u64) -> SongFile {
+fn take_best(set: &mut Vec<SongFile>) -> SongFile {
     let best = (0..set.len())
-        .min_by(|&a, &b| better_first(&set[a], &set[b], longest))
+        .min_by(|&a, &b| better_first(&set[a], &set[b]))
         .expect("callers pass a set with files in it");
     set.remove(best)
 }
@@ -381,7 +375,7 @@ fn compare(keep: &SongFile, copy: &SongFile) -> Likeness {
             Some(s) if s.coverage >= SAME_COVERAGE && s.bit_error <= SAME_BIT_ERROR => {}
             Some(s) if s.coverage >= DIFFERENT_COVERAGE => doubts.push(Doubt::WeakMatch(s)),
             _ if comparable => return Likeness::Different(alike),
-            _ => doubts.push(Doubt::CannotDecode),
+            _ => doubts.push(Doubt::TooShortToCompare),
         }
         if kept.decoded_ms.abs_diff(extra.decoded_ms) > LENGTH_SLACK_MS {
             doubts.push(Doubt::LengthsDiffer {
@@ -389,11 +383,19 @@ fn compare(keep: &SongFile, copy: &SongFile) -> Likeness {
                 extra_ms: extra.decoded_ms,
             });
         }
-        if !keep.is_whole(0) {
+        if !keep.is_whole() {
             doubts.push(Doubt::KeptIsDamaged);
         }
     } else {
         doubts.push(Doubt::CannotDecode);
+    }
+    // Uncompared audio leaves only the tags, and a shared track number
+    // alone (two discs with no disc tags) is not enough of them.
+    let uncompared = doubts
+        .iter()
+        .any(|d| matches!(d, Doubt::CannotDecode | Doubt::TooShortToCompare));
+    if uncompared && !same_song_by_tags(&keep.track, &copy.track) {
+        return Likeness::Different(alike);
     }
     if let (Some(a), Some(b)) = (keep.track.track_number, copy.track.track_number) {
         if a != b {
@@ -421,11 +423,12 @@ impl SongFile {
         std::fs::metadata(&self.path).map_or(0, |m| m.len())
     }
 
-    /// Decodes to its end, at the length its header says and `longest`, the
-    /// longest copy of the same recording (0 when not known yet).
-    fn is_whole(&self, longest: u64) -> bool {
+    /// Decodes to its end, at the length its own header says. A copy
+    /// shorter than another is not damaged for that: it may be another
+    /// edit or master, and the user hears which ([`Doubt::LengthsDiffer`]).
+    fn is_whole(&self) -> bool {
         self.audio.as_ref().is_some_and(|a| {
-            let expected = longest.max(self.track.total_time_ms.unwrap_or(0));
+            let expected = self.track.total_time_ms.unwrap_or(0);
             !a.read_error
                 && a.bad_packets * BAD_PACKET_SHARE <= a.packets
                 && a.decoded_ms + LENGTH_SLACK_MS >= expected
@@ -538,13 +541,14 @@ impl SongFile {
 
 /// Best copy first; the first difference decides. A whole MP3 beats a FLAC
 /// cut short, and lossless beats any bitrate, because a quiet FLAC can have
-/// a lower one than a 320 kbps MP3.
-fn better_first(a: &SongFile, b: &SongFile, longest: u64) -> Ordering {
+/// a lower one than a 320 kbps MP3. Between copies of one quality, the
+/// clearly longer one.
+fn better_first(a: &SongFile, b: &SongFile) -> Ordering {
     let tag_count = |c: &SongFile| c.tags().iter().filter(|(_, has)| *has).count();
     b.audio
         .is_some()
         .cmp(&a.audio.is_some())
-        .then_with(|| b.is_whole(longest).cmp(&a.is_whole(longest)))
+        .then_with(|| b.is_whole().cmp(&a.is_whole()))
         .then_with(|| b.is_lossless().cmp(&a.is_lossless()))
         .then_with(|| {
             if a.is_lossless() && b.is_lossless() {
@@ -552,6 +556,10 @@ fn better_first(a: &SongFile, b: &SongFile, longest: u64) -> Ordering {
             } else {
                 b.weighed_bitrate().cmp(&a.weighed_bitrate())
             }
+        })
+        .then_with(|| match (a.decoded_ms(), b.decoded_ms()) {
+            (Some(x), Some(y)) if x.abs_diff(y) > LENGTH_SLACK_MS => y.cmp(&x),
+            _ => Ordering::Equal,
         })
         .then_with(|| tag_count(b).cmp(&tag_count(a)))
         .then_with(|| a.name_rank().cmp(&b.name_rank()))
@@ -697,8 +705,8 @@ mod tests {
     }
 
     #[test]
-    fn a_file_cut_short_is_found_out_by_its_longer_copy() {
-        // Each header agrees with its own file; only the pair tells.
+    fn of_two_equal_copies_the_longer_is_kept_and_the_gap_left_to_the_user() {
+        // Each header agrees with its own file: another edit, not damage.
         let dir = fresh_dir("shorter");
         let (long, short) = (dir.join("a.wav"), dir.join("b.wav"));
         write_tune_wav(&long, 30);
@@ -708,6 +716,25 @@ mod tests {
         let report = find(&[track(&long, "Song", 1), tagged]);
         let (keep, extra) = only_pair(&report);
         assert_eq!(keep.path, long);
+        assert!(extra
+            .doubts
+            .iter()
+            .any(|d| matches!(d, Doubt::LengthsDiffer { .. })));
+    }
+
+    #[test]
+    fn lossless_is_kept_over_a_longer_lossy_copy() {
+        let dir = fresh_dir("longer-lossy");
+        let (short, long) = (dir.join("short.wav"), dir.join("long.wav"));
+        write_tune_wav(&short, 24);
+        write_tune_wav(&long, 30);
+        let Some(aac) = encode(&long, "long.m4a", &["-c:a", "aac", "-b:a", "128k"]) else {
+            return;
+        };
+        let alac = encode(&short, "short.m4a", &["-c:a", "alac"]).unwrap();
+        let report = find(&[track(&aac, "Song", 1), track(&alac, "Song", 1)]);
+        let (keep, extra) = only_pair(&report);
+        assert_eq!(keep.path, alac);
         assert!(extra
             .doubts
             .iter()
@@ -783,6 +810,33 @@ mod tests {
         let (keep, extra) = only_pair(&report);
         assert_eq!(keep.path, wav);
         assert_eq!(extra.doubts, vec![Doubt::CannotDecode]);
+    }
+
+    #[test]
+    fn uncomparable_files_need_more_than_a_shared_track_number() {
+        let dir = fresh_dir("undecodable-numbers");
+        let (a, b) = (dir.join("a.wma"), dir.join("b.wma"));
+        std::fs::write(&a, b"not decodable").unwrap();
+        std::fs::write(&b, b"not decodable either").unwrap();
+        let report = find(&[track(&a, "Intro", 1), track(&b, "Outro", 1)]);
+        assert!(report.songs.is_empty(), "{report:#?}");
+        let report = find(&[track(&a, "Intro", 1), track(&b, "intro", 1)]);
+        assert_eq!(only_pair(&report).1.doubts, vec![Doubt::CannotDecode]);
+    }
+
+    #[test]
+    fn a_clip_too_short_to_fingerprint_says_so() {
+        let dir = fresh_dir("short-clip");
+        let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+        write_tune_wav(&a, 1);
+        write_tune_wav(&b, 1);
+        let report = find(&[track(&a, "Song", 1), track(&b, "Song", 1)]);
+        let (_, extra) = only_pair(&report);
+        assert!(
+            extra.doubts.contains(&Doubt::TooShortToCompare),
+            "{:?}",
+            extra.doubts
+        );
     }
 
     #[test]
