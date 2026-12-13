@@ -5,7 +5,7 @@
 //! track IDs are saved too; a journal that does not end so was cut off, and
 //! the store works out from the files which moves happened.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,9 +74,12 @@ pub(super) enum Event {
         from: PathBuf,
         to: PathBuf,
     },
-    /// The kept file has its own name again.
+    /// The kept file gave the name back, or never took it. `moved` is the
+    /// move it made, if any: back to its own name, or on to a free one.
     KeptBack {
         id: u64,
+        #[serde(default)]
+        moved: Option<(PathBuf, PathBuf)>,
     },
     /// About to move `id` back.
     Restoring {
@@ -98,6 +101,22 @@ pub(super) enum Event {
     Done,
 }
 
+impl Event {
+    /// The entry this event is about, if any.
+    fn entry(&self) -> Option<u64> {
+        match self {
+            Event::Planned { entry } => Some(entry.id),
+            Event::Landed { id, .. }
+            | Event::NotMoved { id }
+            | Event::KeptRenamed { id, .. }
+            | Event::KeptBack { id, .. }
+            | Event::Restoring { id }
+            | Event::Restored { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
     Planned,
@@ -115,6 +134,11 @@ pub(super) struct State {
     /// file's new name, off the books since the last [`Event::Done`]. Until
     /// then the track IDs may not be saved, and nothing else knows of them.
     pub unsaved: Vec<(PathBuf, PathBuf, u64)>,
+    /// The entries the events since the last [`Event::Done`] are about:
+    /// the run that was cut off, when one was. Repair looks at nothing
+    /// else, since what finished before is settled and its paths may hold
+    /// other files by now.
+    pub since_done: HashSet<u64>,
     /// The last run was cut off.
     pub interrupted: bool,
     next_id: u64,
@@ -123,6 +147,9 @@ pub(super) struct State {
 impl State {
     fn apply(&mut self, event: Event) -> Result<(), String> {
         self.interrupted = !matches!(event, Event::Done | Event::Opened { .. });
+        if let Some(id) = event.entry() {
+            self.since_done.insert(id);
+        }
         let unknown = |id: u64| format!("an event for entry {id}, which it does not have");
         match event {
             Event::Opened { schema } if schema != SCHEMA_VERSION => {
@@ -131,7 +158,10 @@ impl State {
                 ));
             }
             Event::Opened { .. } => {}
-            Event::Done => self.unsaved.clear(),
+            Event::Done => {
+                self.unsaved.clear();
+                self.since_done.clear();
+            }
             Event::Planned { entry } => {
                 self.next_id = self.next_id.max(entry.id + 1);
                 self.entries.insert(entry.id, (*entry, Stage::Planned));
@@ -145,10 +175,11 @@ impl State {
                 let (entry, _) = self.entries.get_mut(&id).ok_or_else(|| unknown(id))?;
                 entry.kept_renamed = Some((from, to));
             }
-            Event::KeptBack { id } => {
+            Event::KeptBack { id, moved } => {
                 let (entry, _) = self.entries.get_mut(&id).ok_or_else(|| unknown(id))?;
-                if let Some((numbered, plain)) = entry.kept_renamed.take() {
-                    self.unsaved.push((plain, numbered, entry.kept_id));
+                entry.kept_renamed = None;
+                if let Some((from, to)) = moved {
+                    self.unsaved.push((from, to, entry.kept_id));
                 }
             }
             Event::Restoring { id } => {
@@ -182,18 +213,29 @@ impl Journal {
         Ok(load(path)?.0)
     }
 
-    /// Open the journal at `path`, making it and its folder when missing. One that cannot
-    /// be understood is an error and is left as it is: it is the only
-    /// record of where the files came from.
+    /// Open the journal at `path`, making it and its folder when missing.
+    /// One that cannot be understood is an error and is left as it is: it
+    /// is the only record of where the files came from.
+    ///
+    /// The journal is locked against every other zytunes until it is
+    /// dropped, so a run's end mark is written before another run can read
+    /// the journal and take the unfinished run for its own.
     pub fn open(path: &Path) -> Result<Self, String> {
         let dir = path.parent().unwrap_or(Path::new("/"));
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        let (state, good_bytes) = load(path)?;
+        make_folder(dir)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|e| format!("open {}: {e}", path.display()))?;
+        match file.lock() {
+            Ok(()) => {}
+            // A filesystem with no locks reads and writes fine; refusing
+            // it would refuse every run on it for good.
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(e) => return Err(format!("lock {}: {e}", path.display())),
+        }
+        let (state, good_bytes) = load(path)?;
         let mut journal = Journal { file, state };
         // A last line cut off mid-write announced nothing that was then
         // done. Left in, the next line would be glued to it.
@@ -229,6 +271,26 @@ impl Journal {
     }
 }
 
+/// Make the duplicates folder `dir` if it is missing, but only inside a
+/// folder that is there and has something in it: an empty one may be the
+/// mount point of a drive that is not mounted, and the copies would be
+/// hidden under it once the drive is.
+fn make_folder(dir: &Path) -> Result<(), String> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let parent = dir.parent().unwrap_or(Path::new("/"));
+    let in_use = std::fs::read_dir(parent).is_ok_and(|mut entries| entries.next().is_some());
+    if !in_use {
+        return Err(format!(
+            "{} is missing or empty (a drive that is not mounted?), so {} was not made there; make it by hand if it belongs there",
+            parent.display(),
+            dir.display()
+        ));
+    }
+    std::fs::create_dir(dir).map_err(|e| format!("create {}: {e}", dir.display()))
+}
+
 /// The state of the journal at `path`, and how many of its bytes are whole
 /// lines.
 fn load(path: &Path) -> Result<(State, u64), String> {
@@ -255,4 +317,71 @@ fn load(path: &Path) -> Result<(State, u64), String> {
             })?;
     }
     Ok((state, whole as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u64) -> Box<SetAside> {
+        Box::new(SetAside {
+            id,
+            run: 1,
+            from: "/m/a".into(),
+            at: "/d/a".into(),
+            stamp: FileFingerprint {
+                mtime_secs: 0,
+                size: 0,
+            },
+            track_id: 7,
+            artist: String::new(),
+            album: String::new(),
+            title: String::new(),
+            kept_id: 9,
+            kept: "/m/k (2)".into(),
+            kept_renamed: None,
+            playlists: vec![],
+        })
+    }
+
+    #[test]
+    fn a_kept_file_that_did_not_move_records_no_move() {
+        let mut state = State::default();
+        for event in [
+            Event::Planned { entry: entry(0) },
+            Event::KeptRenamed {
+                id: 0,
+                from: "/m/k (2)".into(),
+                to: "/m/k".into(),
+            },
+            Event::KeptBack { id: 0, moved: None },
+        ] {
+            state.apply(event).unwrap();
+        }
+        assert!(state.unsaved.is_empty());
+        assert_eq!(state.entries[&0].0.kept_renamed, None);
+    }
+
+    #[test]
+    fn only_the_run_after_the_last_end_mark_is_unfinished() {
+        let mut state = State::default();
+        state.apply(Event::Planned { entry: entry(0) }).unwrap();
+        state.apply(Event::Done).unwrap();
+        state.apply(Event::Planned { entry: entry(1) }).unwrap();
+        assert!(state.interrupted);
+        assert_eq!(state.since_done, HashSet::from([1]));
+    }
+
+    #[test]
+    fn the_folder_is_not_made_in_an_empty_folder() {
+        let base = std::env::temp_dir().join("zytunes-dedupe-journal-mount");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("mnt")).unwrap();
+        let unmounted = base.join("mnt").join("Duplicates");
+        assert!(Journal::open(&unmounted.join("j.jsonl")).is_err());
+        assert!(!unmounted.exists());
+        std::fs::write(base.join("mnt").join("other"), "").unwrap();
+        assert!(Journal::open(&unmounted.join("j.jsonl")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

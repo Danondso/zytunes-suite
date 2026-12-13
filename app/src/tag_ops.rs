@@ -953,7 +953,7 @@ pub(crate) fn apply_release_diff(diff: &ReleaseTagDiff, library_root: &Path) -> 
         sweep_stale_staged(dir);
     }
 
-    let sidecar_errors = carry_sidecars(&rename_map, library_root).errors;
+    let sidecar_errors = carry_sidecars(&rename_map, library_root, &mut |_, _| {}).errors;
 
     ApplyOutcome {
         results,
@@ -987,12 +987,10 @@ fn is_in_progress(path: &Path) -> bool {
         .is_some_and(|e| IN_PROGRESS.iter().any(|p| e.eq_ignore_ascii_case(p)))
 }
 
-/// What became of the files beside the audio.
+/// The files beside the audio that could not follow it.
 #[derive(Debug, Default)]
 pub(crate) struct Carried {
-    /// Old path and new path of each file that moved.
-    pub moves: Vec<(PathBuf, PathBuf)>,
-    /// One message per file that could not be.
+    /// One message per file that stayed.
     pub errors: Vec<String>,
 }
 
@@ -1016,9 +1014,12 @@ pub(crate) struct Carried {
 /// (`artist.jpg` beside the artist's albums, not inside one; a cover
 /// above `CD1` into the album), or into the landing folder itself when
 /// the source lay deeper.
+///
+/// `on_moved` is told of each file as soon as it has moved.
 pub(crate) fn carry_sidecars(
     rename_map: &HashMap<PathBuf, PathBuf>,
     library_root: &Path,
+    on_moved: &mut dyn FnMut(&Path, &Path),
 ) -> Carried {
     use std::collections::BTreeMap;
     let inbox = crate::library_layout::default_inbox_dir(library_root);
@@ -1067,7 +1068,7 @@ pub(crate) fn carry_sidecars(
                 } else {
                     same_depth(dir, to, library_root)
                 };
-                move_sidecars(dir, &target, &mut carried);
+                move_sidecars(dir, &target, &mut carried, on_moved);
                 prune_empty_parents(dir, library_root);
                 if dir.exists() {
                     break;
@@ -1137,7 +1138,12 @@ fn has_subfolder(dir: &Path) -> bool {
 /// are left (a relative one would dangle) and so is a file still being
 /// written ([`IN_PROGRESS`]), which keeps `from` in place.
 /// Whatever stays, and why, goes on `carried.errors`.
-fn move_sidecars(from: &Path, to: &Path, carried: &mut Carried) {
+fn move_sidecars(
+    from: &Path,
+    to: &Path,
+    carried: &mut Carried,
+    on_moved: &mut dyn FnMut(&Path, &Path),
+) {
     if same_inode(from, to) {
         return;
     }
@@ -1174,7 +1180,7 @@ fn move_sidecars(from: &Path, to: &Path, carried: &mut Carried) {
             // Anything that stayed in the subfolder is already on
             // `errors`, and the subfolder stays with it.
             let reported = carried.errors.len();
-            move_sidecars(&path, &to.join(&name), carried);
+            move_sidecars(&path, &to.join(&name), carried, on_moved);
             if carried.errors.len() == reported {
                 if let Err(e) = std::fs::remove_dir(&path) {
                     carried
@@ -1185,7 +1191,7 @@ fn move_sidecars(from: &Path, to: &Path, carried: &mut Carried) {
             continue;
         }
         match move_to_free_name(&path, &to.join(&name)) {
-            Ok(landed) => carried.moves.push((path, landed)),
+            Ok(landed) => on_moved(&path, &landed),
             Err(e) => carried.errors.push(e),
         }
     }

@@ -256,6 +256,14 @@ impl Store {
         if !unchanged(copy) {
             return Err("it is gone or has changed since it was compared".into());
         }
+        // The journal is JSON, which cannot hold such a path, and a move it
+        // cannot record is a file the restore cannot find.
+        if copy.path.to_str().is_none() || keep.path.to_str().is_none() {
+            return Err(
+                "its name or the kept copy's is not valid UTF-8, which the journal cannot record"
+                    .into(),
+            );
+        }
         if same_inode(&keep.path, &copy.path) {
             return Err("it is the copy to keep under another name".into());
         }
@@ -333,10 +341,11 @@ impl Store {
             }
             // The numbered name is a blemish, not a failure.
             other => {
-                if let Ok(landed) = other {
+                let moved = other.ok().map(|landed| {
                     outcome.moved(ids, &keep.path, &landed, kept_id);
-                }
-                journal.append(Event::KeptBack { id: *id })?;
+                    (keep.path.clone(), landed)
+                });
+                journal.append(Event::KeptBack { id: *id, moved })?;
             }
         }
         Ok(())
@@ -349,22 +358,30 @@ impl Store {
             .iter()
             .map(|e| (e.from.clone(), e.at.clone()))
             .collect();
-        let carried = carry_sidecars(&left, &self.root);
-        outcome.sidecar_errors.extend(carried.errors);
-        for (from, to) in carried.moves {
+        // Each move is written down as soon as it is made, so a run cut off
+        // halfway still knows where every moved cover went.
+        let mut failed = None;
+        let mut unrecorded = Vec::new();
+        let carried = carry_sidecars(&left, &self.root, &mut |from, to| {
             // Not a path JSON can hold: it is safe where it is, it just
             // cannot be put back for the user.
             if from.to_str().is_none() || to.to_str().is_none() {
-                outcome.sidecar_errors.push(format!(
+                unrecorded.push(format!(
                     "{} was moved to {} and has to be put back by hand",
                     from.display(),
                     to.display()
                 ));
-                continue;
+            } else if failed.is_none() {
+                let event = Event::Sidecar {
+                    from: from.to_path_buf(),
+                    to: to.to_path_buf(),
+                };
+                failed = journal.append(event).err();
             }
-            journal.append(Event::Sidecar { from, to })?;
-        }
-        Ok(())
+        });
+        outcome.sidecar_errors.extend(carried.errors);
+        outcome.sidecar_errors.extend(unrecorded);
+        failed.map_or(Ok(()), Err)
     }
 
     /// Put the entries `wanted` back where they were, or beside whatever is
@@ -429,12 +446,17 @@ impl Store {
         let Some((numbered, plain)) = &entry.kept_renamed else {
             return Ok(());
         };
+        let mut moved = None;
         if ids.get(plain) == Some(entry.kept_id) && plain.is_file() && !numbered.exists() {
             if let Ok(landed) = move_to_free_name(plain, numbered) {
                 outcome.moved(ids, plain, &landed, entry.kept_id);
+                moved = Some((plain.clone(), landed));
             }
         }
-        journal.append(Event::KeptBack { id: entry.id })
+        journal.append(Event::KeptBack {
+            id: entry.id,
+            moved,
+        })
     }
 
     /// Sidecars go back once audio is back in the folder they sat in, or
@@ -537,11 +559,20 @@ impl Store {
                 ids.record_move(from, to, *id);
             }
         }
-        let entries: Vec<(SetAside, Stage)> = journal.state.entries.values().cloned().collect();
-        let mut taken: HashSet<PathBuf> = entries
-            .iter()
+        // Files that finished runs set aside are not the cut-off run's to claim.
+        let mut taken: HashSet<PathBuf> = journal
+            .state
+            .entries
+            .values()
             .filter(|(_, stage)| *stage == Stage::Landed)
             .map(|(entry, _)| entry.at.clone())
+            .collect();
+        let entries: Vec<(SetAside, Stage)> = journal
+            .state
+            .entries
+            .values()
+            .filter(|(entry, _)| journal.state.since_done.contains(&entry.id))
+            .cloned()
             .collect();
         for (entry, stage) in entries {
             let id = entry.id;
@@ -604,21 +635,25 @@ impl Store {
                 }
             }
             if let Some((numbered, plain)) = &entry.kept_renamed {
-                match (numbered.is_file(), plain.is_file()) {
-                    (true, plain_there) => {
-                        if plain_there && same_inode(numbered, plain) {
-                            let _ = std::fs::remove_file(plain);
-                        }
-                        ids.record_move(plain, numbered, entry.kept_id);
-                        // A restore takes the entry, and this with it.
-                        if journal.state.entries.contains_key(&id) {
-                            journal.append(Event::KeptBack { id })?;
-                        }
+                let not_renamed = match (numbered.is_file(), plain.is_file()) {
+                    // Linked at the plain name, not yet gone from its own.
+                    (true, true) if same_inode(numbered, plain) => {
+                        let _ = std::fs::remove_file(plain);
+                        true
                     }
+                    (true, false) => true,
                     (false, true) => {
                         ids.record_move(numbered, plain, entry.kept_id);
+                        false
                     }
-                    (false, false) => {}
+                    // Two files, and nothing says which is the kept one:
+                    // leave the IDs as the last saved registry has them.
+                    (true, true) | (false, false) => false,
+                };
+                // A restore takes the entry, and this with it.
+                if not_renamed && journal.state.entries.contains_key(&id) {
+                    ids.record_move(plain, numbered, entry.kept_id);
+                    journal.append(Event::KeptBack { id, moved: None })?;
                 }
             }
         }
@@ -928,6 +963,60 @@ mod tests {
                 assert!(points > 10, "only {points} points were reached");
             }
         }
+    }
+
+    #[test]
+    fn repairing_a_cut_off_run_leaves_finished_runs_alone() {
+        // A finished run gave the kept copy the plain name, and a newer
+        // file was filed at the numbered name since. A later run that is
+        // cut off must not hand the kept copy's ID to that newcomer.
+        let f = Fixture::new("repair-scope");
+        let kept_id = f.ids()[&f.root.join(KEPT)];
+        f.set_aside(
+            song(f.file(KEPT), vec![f.file(EXTRA)]),
+            &mut PlaylistStore::new(),
+        );
+        assert_eq!(f.ids()[&f.root.join(EXTRA)], kept_id);
+        write_sine_wav(&f.root.join(KEPT), 2);
+        let next = song(f.file(EXTRA), vec![f.file(ELSEWHERE)]);
+        assert!(killed_at(3, || drop(
+            f.set_aside(next, &mut PlaylistStore::new())
+        )));
+        assert!(f.store.recover().unwrap());
+        let ids = f.ids();
+        assert_eq!(
+            ids[&f.root.join(EXTRA)],
+            kept_id,
+            "the kept copy keeps its ID"
+        );
+        assert_ne!(ids[&f.root.join(KEPT)], kept_id, "the newcomer has its own");
+        f.forget();
+    }
+
+    #[test]
+    fn a_name_the_journal_cannot_hold_is_skipped_not_fatal() {
+        use std::os::unix::ffi::OsStrExt;
+        let f = Fixture::new("non-utf8");
+        let odd = f
+            .root
+            .join("Artist/Album")
+            .join(std::ffi::OsStr::from_bytes(b"01 - Song \xff.wav"));
+        std::fs::copy(f.root.join(ELSEWHERE), &odd).unwrap();
+        let copy = SongFile {
+            track: Track::default(),
+            stamp: FileFingerprint::from_path(&odd).unwrap(),
+            path: odd.clone(),
+            audio: None,
+            has_art: false,
+        };
+        let out = f.set_aside(
+            song(f.file(KEPT), vec![copy, f.file(EXTRA)]),
+            &mut PlaylistStore::new(),
+        );
+        assert_eq!(out.entries.len(), 1, "the rest of the run goes on");
+        assert!(out.skipped[0].1.contains("UTF-8"), "{out:#?}");
+        assert!(odd.exists());
+        f.forget();
     }
 
     #[test]
