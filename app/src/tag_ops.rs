@@ -1577,6 +1577,14 @@ fn refuse_relative_symlink(src: &Path, landing: &Path) -> Result<(), String> {
     }
 }
 
+/// `dest` with each folder below `root` spelled as it already is on disk
+/// (another case or Unicode form of a folder that is there), so a file is
+/// not put into a second folder that a case-folding volume would merge
+/// with the first under a name the library does not have.
+pub(crate) fn adopt_folder_spelling(dest: &Path, root: &Path) -> PathBuf {
+    FolderSpelling::default().adopt(dest, root)
+}
+
 /// The folder spellings already on disk, so a file is filed into the
 /// folder that is there instead of a second one that differs by case
 /// or Unicode normalization form.

@@ -9,7 +9,8 @@ use super::journal::{Event, Journal, SetAside, Stage};
 use crate::cache::{FileFingerprint, Logger};
 use crate::playlist_store::PlaylistStore;
 use crate::tag_ops::{
-    carry_sidecars, move_to_free_name, prune_empty_parents, same_inode, sweep_stale_staged,
+    adopt_folder_spelling, carry_sidecars, move_to_free_name, prune_empty_parents, same_inode,
+    sweep_stale_staged,
 };
 use crate::track_ids::{with_writable_registry, TrackIds};
 
@@ -216,7 +217,7 @@ impl Store {
                         id: journal.next_id(),
                         run,
                         from: copy.path.clone(),
-                        at: self.dir.join(relative),
+                        at: adopt_folder_spelling(&self.dir.join(relative), &self.dir),
                         stamp: copy.stamp,
                         track_id,
                         artist: copy.track.grouping_artist().to_string(),
@@ -410,7 +411,11 @@ impl Store {
                 }
                 self.take_back_plain_name(&entry, journal, ids, outcome)?;
                 journal.append(Event::Restoring { id: entry.id })?;
-                match move_to_free_name(&entry.at, &entry.from) {
+                // The folder may be gone and back under another case
+                // (filing made `Dirt` after `dirt` emptied): go into the
+                // one there, under the name the library will list.
+                let back = adopt_folder_spelling(&entry.from, &self.root);
+                match move_to_free_name(&entry.at, &back) {
                     Ok(landed) => {
                         outcome.moved(ids, &entry.at, &landed, entry.track_id);
                         journal.append(Event::Restored {
@@ -483,7 +488,7 @@ impl Store {
                 journal.append(Event::SidecarBack { to })?;
                 continue;
             }
-            match move_to_free_name(&to, &from) {
+            match move_to_free_name(&to, &adopt_folder_spelling(&from, &self.root)) {
                 Ok(_) => {
                     self.prune(&to);
                     journal.append(Event::SidecarBack { to })?;
@@ -615,7 +620,8 @@ impl Store {
                 }
                 Stage::Restoring => {
                     // The kept copy can have the same size and time.
-                    let back = numbered_names(&entry.from)
+                    let from = adopt_folder_spelling(&entry.from, &self.root);
+                    let back = numbered_names(&from)
                         .find(|p| is_it(p) && ids.get(p) != Some(entry.kept_id));
                     match back {
                         Some(back) if same_inode(&back, &entry.at) => {
@@ -993,6 +999,8 @@ mod tests {
         f.forget();
     }
 
+    // macOS (APFS) refuses such a name outright, so it cannot arise there.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_name_the_journal_cannot_hold_is_skipped_not_fatal() {
         use std::os::unix::ffi::OsStrExt;
@@ -1035,6 +1043,24 @@ mod tests {
         assert!(f.store.recover().unwrap());
         assert_eq!(f.tree(), tree);
         assert!(f.store.list().unwrap().is_empty());
+        f.forget();
+    }
+
+    #[test]
+    fn a_restore_goes_into_the_folder_spelling_now_on_disk() {
+        // Set aside, its folder emptied and removed, then made again under
+        // another case by filing: the restore lands in that folder, under
+        // the path a scan lists.
+        let f = Fixture::new("restore-spelling");
+        let song = song(f.file(KEPT), vec![f.file(ELSEWHERE)]);
+        f.set_aside(song, &mut PlaylistStore::new());
+        assert!(!f.root.join("Artist/Album mp3").exists());
+        let respelled = f.root.join("Artist/ALBUM MP3");
+        std::fs::create_dir(&respelled).unwrap();
+        std::fs::write(respelled.join("other.txt"), "").unwrap();
+        let out = f.restore_all(&mut PlaylistStore::new());
+        assert_eq!(out.entries[0].at, respelled.join("01 Song.wav"));
+        assert!(f.ids().contains_key(&respelled.join("01 Song.wav")));
         f.forget();
     }
 
