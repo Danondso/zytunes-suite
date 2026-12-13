@@ -1096,6 +1096,9 @@ mod tests {
     /// copy and a doubtful one, and `/m/A/B/2.flac` over one copy.
     fn app_with_found() -> App {
         let mut app = App::new();
+        // Not whatever the machine's config says: a failed reread asks for
+        // a full scan of this folder, and CI has no config.
+        app.music_dir_cache = Some(PathBuf::from("/m"));
         let songs = vec![
             Song {
                 keep: file("/m/A/B/1.flac", 1),
