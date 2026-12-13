@@ -129,7 +129,7 @@ fn hint(screen: &DedupeScreen) -> String {
         DedupeTab::Found => {
             let (n, bytes) = screen.ticked_totals();
             format!(
-                " Space tick · ←/→ keep · p play · Enter set aside {n} ({}) · [/] or s artist · A library · Tab · Esc",
+                " Space tick · ←/→ choose the copy to keep · p play · Enter set aside {n} ({}) · [/] or s artist · A library · Tab · Esc",
                 format_bytes_compact(bytes)
             )
         }

@@ -486,17 +486,36 @@ impl App {
                 }
             }
             KeyCode::Left | KeyCode::Right => {
-                if let Some(FoundRow::Extra(s, e)) = row {
-                    if let Some(songs) = screen.songs_mut() {
-                        let song = &mut songs[s];
-                        song.song.keep_instead(e);
-                        song.ticked.iter_mut().for_each(|t| *t = false);
-                        screen.found_cursor = rows
-                            .iter()
-                            .position(|r| *r == FoundRow::Keep(s))
-                            .unwrap_or(0);
-                    }
+                let forward = key.code == KeyCode::Right;
+                let Some(songs) = screen.songs_mut() else {
+                    return;
+                };
+                let (s, chosen) = match row {
+                    // On a copy: keep that one.
+                    Some(FoundRow::Extra(s, e)) => (s, e),
+                    // On the kept row: cycle through the copies.
+                    Some(FoundRow::Keep(s)) if forward => (s, 0),
+                    Some(FoundRow::Keep(s)) => (s, songs[s].song.extras.len() - 1),
+                    None => return,
+                };
+                let song = &mut songs[s];
+                song.song.keep_instead(chosen);
+                // The copy kept until now is the user's to set aside; the
+                // rest were not compared with the new keeper.
+                song.ticked = (0..song.song.extras.len()).map(|i| i == chosen).collect();
+                if matches!(row, Some(FoundRow::Keep(_))) && forward {
+                    // The old keeper goes last, so the next → reaches the
+                    // next copy.
+                    song.song.extras.rotate_left(1);
+                    song.ticked.rotate_left(1);
+                } else if matches!(row, Some(FoundRow::Keep(_))) {
+                    song.song.extras.rotate_right(1);
+                    song.ticked.rotate_right(1);
                 }
+                screen.found_cursor = rows
+                    .iter()
+                    .position(|r| *r == FoundRow::Keep(s))
+                    .unwrap_or(0);
             }
             KeyCode::Enter => {
                 let (count, bytes) = screen.ticked_totals();
@@ -1117,40 +1136,78 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// `(kept, [(copy, ticked)])` of song `s`.
+    fn song_state(app: &App, s: usize) -> (String, Vec<(String, bool)>) {
+        let Found::Ready(songs) = &app.dedupe.as_ref().unwrap().found else {
+            panic!("nothing found")
+        };
+        let song = &songs[s];
+        let name = |f: &zytunes::dedupe::SongFile| f.path.display().to_string();
+        let extras = song.song.extras.iter().zip(&song.ticked);
+        (
+            name(&song.song.keep),
+            extras.map(|(e, t)| (name(&e.copy), *t)).collect(),
+        )
+    }
+
     #[test]
-    fn choosing_another_copy_to_keep_unticks_the_song() {
+    fn choosing_another_copy_to_keep_ticks_the_one_kept_until_now() {
         let (tx, rx) = mpsc::channel();
         let mut app = app_with_found();
         press(&mut app, &tx, &[KeyCode::Down, KeyCode::Right]);
-        let screen = app.dedupe.as_ref().unwrap();
-        let Found::Ready(songs) = &screen.found else {
+        assert_eq!(
+            song_state(&app, 0),
+            (
+                "/m/A/B/1.mp3".into(),
+                vec![
+                    ("/m/A/B/1.flac".into(), true),
+                    ("/m/A/B/1 (2).mp3".into(), false)
+                ]
+            )
+        );
+        let Found::Ready(songs) = &app.dedupe.as_ref().unwrap().found else {
             panic!()
         };
-        assert_eq!(songs[0].song.keep.path, Path::new("/m/A/B/1.mp3"));
-        assert!(songs[0].ticked.iter().all(|t| !t));
-        assert!(songs[0]
-            .song
-            .extras
-            .iter()
-            .all(|e| e.doubts == [Doubt::KeptByHand]));
+        assert!(
+            songs[0].song.extras[0].is_certain(),
+            "that pair was compared"
+        );
+        assert_eq!(songs[0].song.extras[1].doubts, [Doubt::KeptByHand]);
+        let screen = app.dedupe.as_ref().unwrap();
         assert_eq!(
             screen.found_cursor, 0,
             "the cursor follows to the kept copy"
         );
-        press(
-            &mut app,
-            &tx,
-            &[
-                KeyCode::Down,
-                KeyCode::Char(' '),
-                KeyCode::Enter,
-                KeyCode::Enter,
-            ],
-        );
+        press(&mut app, &tx, &[KeyCode::Enter, KeyCode::Enter]);
         assert_eq!(
             sent_songs(&rx)[0],
             ("/m/A/B/1.mp3".into(), vec!["/m/A/B/1.flac".into()])
         );
+    }
+
+    #[test]
+    fn arrows_on_the_kept_row_go_through_every_copy() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app_with_found();
+        let kept = |app: &App| song_state(app, 0).0;
+        press(&mut app, &tx, &[KeyCode::Right]);
+        assert_eq!(kept(&app), "/m/A/B/1.mp3");
+        press(&mut app, &tx, &[KeyCode::Right]);
+        assert_eq!(kept(&app), "/m/A/B/1 (2).mp3");
+        press(&mut app, &tx, &[KeyCode::Right]);
+        assert_eq!(kept(&app), "/m/A/B/1.flac", "round to the first again");
+        press(&mut app, &tx, &[KeyCode::Left]);
+        assert_eq!(kept(&app), "/m/A/B/1 (2).mp3");
+        press(&mut app, &tx, &[KeyCode::Left]);
+        assert_eq!(kept(&app), "/m/A/B/1.mp3");
+        // Only the copy just given up is ticked.
+        let ticked: Vec<String> = song_state(&app, 0)
+            .1
+            .into_iter()
+            .filter(|(_, t)| *t)
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(ticked, ["/m/A/B/1 (2).mp3"]);
     }
 
     #[test]
