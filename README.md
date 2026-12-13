@@ -263,7 +263,7 @@ Inside the import overlay:
 | `Enter` | Found: set the ticked copies aside, after a confirm. When the screen is on an artist, a clean run then goes on to the next artist that has copies; a run that left a file behind raises an alert and stays |
 | `r` | Set aside: put the ticked entries back (the one under the cursor when none is ticked), after a confirm |
 | `u` | Set aside: put the whole last run back, after a confirm |
-| `x` | Set aside: move the ticked entries (the one under the cursor when none is ticked) to the system trash, after a confirm. Never a permanent delete: a file the trash will not take stays. An entry whose kept copy is no longer in the library is left, since it may be the last copy. Play counts go to the kept copy; cover art goes too once nothing set aside from its folder is left |
+| `x` | Set aside: move the ticked entries (the one under the cursor when none is ticked) to the system trash, after a confirm. Never a permanent delete: a file the trash will not take stays. An entry whose kept copy is no longer in the library is left, since it may be the last copy. Only the file recorded there is trashed (same size and time). On Linux, a copy on a drive whose own trash folder cannot be found or made stays set aside, instead of being copied whole to the home drive's trash. Play counts go to the kept copy; cover art goes too once nothing set aside from its folder is left and its music is not back in the library. Waits for a device transfer to finish |
 | `L` | Dump the log, as elsewhere: what was left where it was, and why |
 | `Esc` / `q` | Close; while moving, stop after the current song |
 

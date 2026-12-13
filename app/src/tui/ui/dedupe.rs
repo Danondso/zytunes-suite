@@ -100,16 +100,14 @@ pub(super) fn draw_dedupe(f: &mut Frame, app: &App) {
     };
     let line = match (&screen.moving, &screen.note) {
         (Some(m), _) => Line::from(Span::styled(
-            format!(
-                " {} {}/{}…  Esc stops after the current song",
-                match m.kind {
-                    DedupeRun::Restore => "Restoring",
-                    DedupeRun::SetAside => "Setting aside",
-                    DedupeRun::Delete => "Moving to the trash",
-                },
-                m.done,
-                m.total
-            ),
+            match m.kind {
+                DedupeRun::SetAside => format!(
+                    " Setting aside {}/{}…  Esc stops after the current song",
+                    m.done, m.total
+                ),
+                DedupeRun::Restore => format!(" Restoring {} copy(ies)…", m.total),
+                DedupeRun::Delete => format!(" Moving {} copy(ies) to the trash…", m.total),
+            },
             t.dim(),
         )),
         (None, Some((note, is_error))) => Line::from(Span::styled(

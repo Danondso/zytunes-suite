@@ -135,7 +135,66 @@ impl Outcome {
 type TrashFn = fn(&Path) -> Result<(), String>;
 
 fn system_trash(path: &Path) -> Result<(), String> {
-    trash::delete(path).map_err(|e| format!("could not move {} to the trash: {e}", path.display()))
+    trash_stays_on_its_drive(path)?;
+    #[allow(unused_mut)]
+    let mut trash = trash::TrashContext::default();
+    // Finder's default asks for Automation permission, fails over SSH and
+    // plays a sound per file.
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        trash.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    trash
+        .delete(path)
+        .map_err(|e| format!("could not move {} to the trash: {e}", path.display()))
+}
+
+/// The freedesktop trash falls back to the home trash when a drive's own
+/// cannot be used, copying the whole file onto the home drive. Refuse that:
+/// the file is on another drive than the home trash, and that drive has no
+/// trash folder for this user and none can be made.
+#[cfg(target_os = "linux")]
+fn trash_stays_on_its_drive(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let device = |p: &Path| {
+        p.ancestors()
+            .find_map(|a| std::fs::metadata(a).ok())
+            .map(|m| m.dev())
+    };
+    let home_trash = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|d| d.join("Trash"));
+    let file_device = device(path);
+    if home_trash.as_deref().and_then(device) == file_device {
+        return Ok(());
+    }
+    // The top of the file's drive: the highest folder still on it.
+    let topdir = path
+        .ancestors()
+        .skip(1)
+        .find(|a| a.parent().is_none_or(|p| device(p) != file_device))
+        .unwrap_or(Path::new("/"));
+    // SAFETY: getuid cannot fail and has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let shared = topdir.join(".Trash").join(uid.to_string());
+    let own = topdir.join(format!(".Trash-{uid}"));
+    if shared.is_dir() || own.is_dir() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&own).map_err(|e| {
+        format!(
+            "{} has no trash folder and none can be made ({e}), so the trash would copy the whole file to the home drive; it stays set aside",
+            topdir.display()
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trash_stays_on_its_drive(_: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// The set-aside copies of one library.
@@ -421,8 +480,10 @@ impl Store {
                     .is_some_and(|k| k.starts_with(&self.root) && k.is_file());
                 let why = if !entry.at.starts_with(&self.dir) {
                     Some("it is not in the duplicates folder".to_string())
-                } else if !entry.at.is_file() {
-                    Some("it is no longer in the duplicates folder".to_string())
+                } else if FileFingerprint::from_path(&entry.at) != Some(entry.stamp) {
+                    // Another file now at that name is not the copy that was
+                    // checked against its kept one.
+                    Some("it is not the file that was set aside there".to_string())
                 } else if !kept_there {
                     Some(
                         "the copy kept in its place is no longer in the library, so this may be the last copy; restore it instead"
@@ -452,17 +513,26 @@ impl Store {
         journal: &mut Journal,
         outcome: &mut Outcome,
     ) -> Result<(), String> {
-        let folders: Vec<PathBuf> = journal
+        let folder = |e: &SetAside| e.from.parent().map(Path::to_path_buf);
+        let deleted: Vec<PathBuf> = outcome.entries.iter().filter_map(folder).collect();
+        let remaining: Vec<PathBuf> = journal
             .state
             .entries
             .values()
-            .filter_map(|(e, _)| e.from.parent().map(Path::to_path_buf))
+            .filter_map(|(e, _)| folder(e))
             .collect();
+        // Only the covers of the folders this delete emptied, and never one
+        // whose album is back in the library (its return failed): that one
+        // belongs with the music, not in the trash.
         let orphaned: Vec<(PathBuf, PathBuf)> = journal
             .state
             .sidecars
             .iter()
-            .filter(|(from, _)| !folders.iter().any(|dir| sidecar_of(from, dir)))
+            .filter(|(from, _)| {
+                deleted.iter().any(|dir| sidecar_of(from, dir))
+                    && !remaining.iter().any(|dir| sidecar_of(from, dir))
+                    && !from.parent().is_some_and(holds_audio)
+            })
             .cloned()
             .collect();
         for (_, to) in orphaned {
@@ -753,6 +823,15 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Whether there is audio in `dir` itself.
+fn holds_audio(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| crate::dirlib::is_audio_file(&e.path()))
+    })
 }
 
 /// Whether the sidecar that was at `from` sat beside audio in `dir`: in
@@ -1223,6 +1302,55 @@ mod tests {
             assert_eq!(now[&f.root.join(name)], ids[&f.root.join(name)], "{name}");
         }
         assert!(f.store.list().unwrap().is_empty());
+        f.forget();
+    }
+
+    #[test]
+    fn only_the_file_that_was_set_aside_is_deleted() {
+        let f = Fixture::new("delete-other-file");
+        f.set_aside(
+            song(f.file(KEPT), vec![f.file(ELSEWHERE)]),
+            &mut PlaylistStore::new(),
+        );
+        let entry = f.store.list().unwrap().remove(0);
+        std::fs::write(&entry.at, "another file under that name").unwrap();
+        let out = f.store.delete(&[entry.id]).unwrap();
+        assert!(out.entries.is_empty());
+        assert!(out.skipped[0].1.contains("not the file"), "{out:#?}");
+        assert!(entry.at.exists());
+        f.forget();
+    }
+
+    #[test]
+    fn a_cover_whose_album_is_back_is_never_trashed() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
+            return; // root ignores the read-only folder this needs
+        }
+        let f = Fixture::new("delete-cover-scope");
+        f.set_aside(
+            song(f.file(KEPT), vec![f.file(ELSEWHERE)]),
+            &mut PlaylistStore::new(),
+        );
+        // The scan cannot go back: its folder is read-only.
+        let scans = f.base.join("Duplicates/Artist/Album mp3/Scans");
+        let lock = |mode| std::fs::set_permissions(&scans, std::fs::Permissions::from_mode(mode));
+        lock(0o555).unwrap();
+        let out = f.restore_all(&mut PlaylistStore::new());
+        assert_eq!(out.sidecar_errors.len(), 1, "{out:#?}");
+        lock(0o755).unwrap();
+        // An unrelated copy is set aside and deleted.
+        f.set_aside(
+            song(f.file(KEPT), vec![f.file(EXTRA)]),
+            &mut PlaylistStore::new(),
+        );
+        let all: Vec<u64> = f.store.list().unwrap().iter().map(|e| e.id).collect();
+        let out = f.store.delete(&all).unwrap();
+        assert_eq!(out.entries.len(), 1, "{out:#?}");
+        assert!(
+            scans.join("back.png").exists(),
+            "its album is in the library"
+        );
         f.forget();
     }
 

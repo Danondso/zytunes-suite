@@ -472,8 +472,10 @@ impl App {
             }
             return;
         }
-        if screen.moving.is_some() {
-            if key.code == KeyCode::Esc {
+        if let Some(moving) = screen.moving {
+            // Only a set-aside can stop between songs; restore and delete
+            // are short and run to the end.
+            if key.code == KeyCode::Esc && moving.kind == DedupeRun::SetAside {
                 screen.cancel.store(true, Ordering::Relaxed);
                 screen.note = Some(("Stopping after the song being moved…".into(), false));
             }
@@ -648,8 +650,12 @@ impl App {
                     .filter(|e| ids.contains(&e.id))
                     .map(|e| e.stamp.size)
                     .sum();
-                if !ids.is_empty() {
-                    screen.confirm = Some(DedupeConfirm::Delete { ids, bytes });
+                if ids.is_empty() {
+                    return;
+                }
+                match &blocked {
+                    Some(why) => screen.note = Some((why.clone(), true)),
+                    None => screen.confirm = Some(DedupeConfirm::Delete { ids, bytes }),
                 }
             }
             KeyCode::Char('u') => {
@@ -948,7 +954,10 @@ impl App {
             self.playlists = playlists;
             self.persist_playlists();
         }
-        self.follow_moved_files(&paths_to_follow(&outcome, kind == DedupeRun::Restore));
+        // A delete moves nothing the app holds a path to.
+        if kind != DedupeRun::Delete {
+            self.follow_moved_files(&paths_to_follow(&outcome, kind == DedupeRun::Restore));
+        }
         match library {
             None => {}
             Some(Ok(lib)) => self.install_reread_library(lib),
@@ -1845,6 +1854,56 @@ mod tests {
         assert!(rx.try_recv().is_err(), "x only asks");
         press(&mut app, &tx, &[KeyCode::Char('y')]);
         assert!(matches!(rx.try_recv(), Ok(BgCommand::DedupeDelete { ids, .. }) if ids == [1]));
+    }
+
+    #[test]
+    fn x_waits_for_a_device_transfer() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        app.sync.status = SyncStatus::Running {
+            current: 0,
+            total: 1,
+        };
+        let screen = app.dedupe.as_mut().unwrap();
+        screen.tab = DedupeTab::SetAside;
+        screen.aside = Aside::Ready(vec![entry(0, 5, "/m/A/B/1.mp3", "/m/A/B/1.flac")]);
+        press(&mut app, &tx, &[KeyCode::Char('x'), KeyCode::Char('y')]);
+        assert!(app.dedupe.as_ref().unwrap().confirm.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_delete_points_nothing_at_the_kept_copys_old_name() {
+        // The kept copy took the plain name the deleted one gave up; the
+        // queue holds that name and must keep it.
+        let mut app = app_with_found();
+        app.sync.queue.push(QueuedItem {
+            label: "B".into(),
+            tracks: vec![SyncItem {
+                artist: "A".into(),
+                album: "B".into(),
+                name: "Song".into(),
+                location: "/m/A/B/1.mp3".into(),
+                track_number: None,
+                genre: None,
+                overwrite_targets: vec![],
+            }],
+        });
+        let mut deleted = entry(0, 5, "/m/A/B/1.mp3", "/m/A/B/1 (2).mp3");
+        deleted.kept_renamed = Some(("/m/A/B/1 (2).mp3".into(), "/m/A/B/1.mp3".into()));
+        app.on_dedupe_done(
+            DedupeRun::Delete,
+            Ok(Box::new(DedupeDone {
+                outcome: Outcome {
+                    entries: vec![deleted],
+                    ..Default::default()
+                },
+                playlists: Default::default(),
+                listed: Ok(vec![]),
+                library: None,
+            })),
+        );
+        assert_eq!(app.sync.queue[0].tracks[0].location, "/m/A/B/1.mp3");
     }
 
     #[test]
