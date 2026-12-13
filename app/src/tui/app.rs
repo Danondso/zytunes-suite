@@ -1,3 +1,5 @@
+#[path = "app/dedupe.rs"]
+mod dedupe;
 #[path = "app/disc.rs"]
 mod disc;
 #[path = "app/disc_search.rs"]
@@ -17,6 +19,9 @@ mod scan_phrase;
 #[path = "tag_manager.rs"]
 pub mod tag_manager;
 
+#[cfg(test)]
+pub use dedupe::FoundSong;
+pub use dedupe::{Aside, DedupeConfirm, DedupeScreen, DedupeTab, Found, FoundRow};
 pub use disc::release_details;
 pub use disc_search::{hit_label, DiscSearch, DiscSearchPhase};
 pub use disc_state::{CdState, DiscPhase, DiscRow, DiscSession, RowStatus};
@@ -580,7 +585,7 @@ pub fn build_now_playing_metadata(track: Option<&Track>) -> (Option<u32>, String
 /// Compact human-readable byte size used in the now-playing marquee.
 /// Matches the rendering convention in `tui::ui::format_bytes`; kept local
 /// here so `app.rs` does not need a back-edge into the renderer module.
-fn format_bytes_compact(n: u64) -> String {
+pub fn format_bytes_compact(n: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     const GB: u64 = 1024 * MB;
@@ -1561,6 +1566,11 @@ pub struct App {
     /// from MusicBrainz; key events route into the overlay's dispatcher
     /// when this is set, similar to `import_overlay`.
     pub tag_manager: Option<TagManagerOverlay>,
+    /// The Duplicates screen (`U`); `Some` = open.
+    pub dedupe: Option<DedupeScreen>,
+    /// `dedupe_dir` from config, checked when the screen opens
+    /// (`zytunes::dedupe::resolve_dir`).
+    pub dedupe_dir: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1754,6 +1764,8 @@ impl App {
             scan_fingerprint: true,
             music_dir_cache: None, // overwritten below from config
             dump_dir: None,        // overwritten below from config
+            dedupe: None,
+            dedupe_dir: None, // overwritten below from config
             tag_manager: None,
             pending_audio_commands: Vec::new(),
             stems: StemState::default(),
@@ -1772,6 +1784,7 @@ impl App {
         // during App::new() and keeps config plumbing in one place.
         let cfg = crate::config::load();
         app.dump_dir = cfg.resolve_dump_dir();
+        app.dedupe_dir = cfg.dedupe_dir.clone();
         app.album_art_style = cfg
             .album_art_style
             .as_deref()
@@ -2644,8 +2657,29 @@ impl App {
         if self.tag_manager.is_some() {
             return;
         }
+        let tracks = match self.selection_tracks() {
+            Ok(tracks) => tracks,
+            Err(why) => {
+                if let Some(why) = why {
+                    self.set_toast(why.into(), true);
+                }
+                return;
+            }
+        };
+        self.enqueue_file_clusters(
+            zytunes::library_layout::cluster_by_album(tracks),
+            Some(cmd_tx),
+            true,
+        );
+    }
+
+    /// The library tracks of what is selected: the sidebar artist or
+    /// album, the album in the Albums panel, or the album of the track
+    /// row. `Err` with a message for the user, or none when there is
+    /// nothing to say.
+    fn selection_tracks(&self) -> Result<Vec<Track>, Option<&'static str>> {
         let Some(lib) = self.library.as_ref() else {
-            return;
+            return Err(None);
         };
         let tracks: Vec<Track> = match self.active_panel {
             Panel::Library => match self.sidebar_items.get(self.sidebar_selected) {
@@ -2653,14 +2687,11 @@ impl App {
                 Some(SidebarEntry::Album { artist, album }) => {
                     lib.album_tracks_by_artist(artist, album).cloned().collect()
                 }
-                _ => {
-                    self.set_toast("Select an artist or album to file".into(), true);
-                    return;
-                }
+                _ => return Err(Some("Select an artist or album first")),
             },
             Panel::Albums => {
                 let Some(info) = self.album_list.get(self.album_selected) else {
-                    return;
+                    return Err(None);
                 };
                 lib.album_tracks_by_artist(&info.artist, &info.name)
                     .cloned()
@@ -2668,7 +2699,7 @@ impl App {
             }
             Panel::TrackList => {
                 let Some(t) = self.track_list.get(self.track_selected) else {
-                    return;
+                    return Err(None);
                 };
                 // The row carries the TRACK artist, but albums are keyed
                 // by the grouping (album) artist. Resolve the library track
@@ -2684,17 +2715,12 @@ impl App {
                     .cloned()
                     .collect()
             }
-            _ => return,
+            _ => return Err(None),
         };
         if tracks.is_empty() {
-            self.set_toast("No tracks to file".into(), true);
-            return;
+            return Err(Some("No tracks in the selection"));
         }
-        self.enqueue_file_clusters(
-            zytunes::library_layout::cluster_by_album(tracks),
-            Some(cmd_tx),
-            true,
-        );
+        Ok(tracks)
     }
 
     /// Open the first of `clusters` and queue the rest. `user_initiated`
@@ -3584,12 +3610,7 @@ impl App {
                 // were never written, so the anchor must not follow them.
                 let reread = lib.is_some();
                 if let Some(lib) = lib {
-                    self.library = Some(lib);
-                    self.inbox.hold_until_library = false;
-                    self.refresh_queued_sync_tags();
-                    self.refresh_track_info_lib();
-                    self.rebuild_artist_device_status();
-                    self.refresh_sidebar();
+                    self.install_reread_library(lib);
                 }
                 if overlay_matches {
                     if reread {
@@ -3637,6 +3658,16 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Show a library that a reread after moving files produced.
+    fn install_reread_library(&mut self, lib: Box<dyn MusicLibrary + Send>) {
+        self.library = Some(lib);
+        self.inbox.hold_until_library = false;
+        self.refresh_queued_sync_tags();
+        self.refresh_track_info_lib();
+        self.rebuild_artist_device_status();
+        self.refresh_sidebar();
     }
 
     /// Update `tag_manager.anchor` to point at the post-rename artist/album/

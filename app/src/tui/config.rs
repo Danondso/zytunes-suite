@@ -11,6 +11,9 @@ pub struct Config {
     /// Where `B` (TUI) copies the device's music. Unset or blank uses
     /// `~/zytunes-dump`. See [`Config::resolve_dump_dir`].
     pub dump_dir: Option<String>,
+    /// Where the Duplicates screen (`U`) sets copies aside. Unset or blank
+    /// uses `Duplicates` beside the music folder.
+    pub dedupe_dir: Option<String>,
     /// Shared cache root (dirlib scans, album art, default stem cache,
     /// model checkpoints, play history). Unset uses `~/.cache/zytunes`.
     /// A blank string reads as unset. Does not relocate device-scoped

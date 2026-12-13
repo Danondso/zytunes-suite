@@ -1,0 +1,1046 @@
+//! The Duplicates screen (`U` in Library mode).
+//!
+//! Two tabs: **Found** lists the songs the chosen artist, album or whole
+//! library holds more than once, with the copy to keep and the copies to
+//! set aside; **Set aside** lists what is in the duplicates folder and
+//! puts it back. The comparing runs on its own thread, the moving on the
+//! worker; nothing moves until the user confirms.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+
+use crossterm::event::{KeyCode, KeyEvent};
+use zytunes::dedupe::{Report, SetAside, Song};
+use zytunes::library::Track;
+
+use super::{App, BrowseMode, StemStatus, SyncStatus};
+use crate::background::{BgCommand, DedupeDone};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupeTab {
+    Found,
+    SetAside,
+}
+
+/// What the Found tab shows.
+#[derive(Debug)]
+pub enum Found {
+    Comparing { done: usize, total: usize },
+    Ready(Vec<FoundSong>),
+    Failed(String),
+}
+
+/// A song with copies, and which of them the user ticked.
+#[derive(Debug)]
+pub struct FoundSong {
+    pub song: Song,
+    /// One per extra.
+    pub ticked: Vec<bool>,
+}
+
+impl FoundSong {
+    #[cfg(test)]
+    pub fn for_test(song: Song) -> Self {
+        Self::new(song)
+    }
+
+    fn new(song: Song) -> Self {
+        let ticked = song.extras.iter().map(|e| e.is_certain()).collect();
+        FoundSong { song, ticked }
+    }
+}
+
+/// A row the cursor can be on in the Found tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoundRow {
+    Keep(usize),
+    Extra(usize, usize),
+}
+
+#[derive(Debug)]
+pub enum Aside {
+    Loading,
+    Ready(Vec<SetAside>),
+    Failed(String),
+}
+
+/// A question the screen is waiting on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DedupeConfirm {
+    SetAside { count: usize, bytes: u64 },
+    Restore { ids: Vec<u64> },
+}
+
+/// A move running on the worker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moving {
+    pub restoring: bool,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Debug)]
+pub struct DedupeScreen {
+    pub tab: DedupeTab,
+    /// What was compared: `Artist`, `Artist / Album`, or the library.
+    pub label: String,
+    pub found: Found,
+    pub found_cursor: usize,
+    pub aside: Aside,
+    pub aside_cursor: usize,
+    pub aside_ticked: HashSet<u64>,
+    pub confirm: Option<DedupeConfirm>,
+    pub moving: Option<Moving>,
+    /// What the last move did, shown until the next.
+    pub note: Option<(String, bool)>,
+    pub dir: PathBuf,
+    pub music_root: PathBuf,
+    /// Tells the comparing (or a set-aside run) to stop.
+    pub cancel: Arc<AtomicBool>,
+    /// Which comparing run the Found tab is waiting for.
+    pub gen: u64,
+}
+
+impl DedupeScreen {
+    pub fn found_rows(&self) -> Vec<FoundRow> {
+        let Found::Ready(songs) = &self.found else {
+            return Vec::new();
+        };
+        songs
+            .iter()
+            .enumerate()
+            .flat_map(|(s, song)| {
+                std::iter::once(FoundRow::Keep(s))
+                    .chain((0..song.song.extras.len()).map(move |e| FoundRow::Extra(s, e)))
+            })
+            .collect()
+    }
+
+    /// Set-aside entries, newest run first, in the order they are listed.
+    pub fn aside_rows(&self) -> Vec<&SetAside> {
+        let Aside::Ready(entries) = &self.aside else {
+            return Vec::new();
+        };
+        let mut rows: Vec<&SetAside> = entries.iter().collect();
+        rows.sort_by(|a, b| b.run.cmp(&a.run).then(a.id.cmp(&b.id)));
+        rows
+    }
+
+    /// `(copies, bytes)` ticked.
+    pub fn ticked_totals(&self) -> (usize, u64) {
+        let Found::Ready(songs) = &self.found else {
+            return (0, 0);
+        };
+        songs
+            .iter()
+            .flat_map(|s| s.song.extras.iter().zip(&s.ticked))
+            .filter(|(_, ticked)| **ticked)
+            .fold((0, 0), |(n, bytes), (e, _)| {
+                (n + 1, bytes + e.copy.size_bytes())
+            })
+    }
+
+    fn songs_mut(&mut self) -> Option<&mut Vec<FoundSong>> {
+        match &mut self.found {
+            Found::Ready(songs) => Some(songs),
+            _ => None,
+        }
+    }
+}
+
+/// Make up to `n` threads busy comparing, leaving the rest for playback.
+fn comparing_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
+impl App {
+    /// `U` in Library mode: compare the selected artist or album.
+    pub fn open_dedupe(&mut self, cmd_tx: &mpsc::Sender<BgCommand>) {
+        if self.dedupe.is_some() {
+            return;
+        }
+        let tracks = match self.selection_tracks() {
+            Ok(tracks) => tracks,
+            Err(why) => {
+                if let Some(why) = why {
+                    self.set_toast(why.into(), true);
+                }
+                return;
+            }
+        };
+        let Some(music_root) = self.music_root() else {
+            self.set_toast("Set music_dir in config.toml".into(), true);
+            return;
+        };
+        let dir = match zytunes::dedupe::resolve_dir(&music_root, self.dedupe_dir.as_deref()) {
+            Ok(dir) => dir,
+            Err(why) => {
+                self.set_toast(format!("Duplicates: {why}"), true);
+                return;
+            }
+        };
+        let label = scope_label(&tracks);
+        self.dedupe = Some(DedupeScreen {
+            tab: DedupeTab::Found,
+            label,
+            found: Found::Comparing { done: 0, total: 0 },
+            found_cursor: 0,
+            aside: Aside::Loading,
+            aside_cursor: 0,
+            aside_ticked: HashSet::new(),
+            confirm: None,
+            moving: None,
+            note: None,
+            dir: dir.clone(),
+            music_root: music_root.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            gen: 0,
+        });
+        self.start_comparing(tracks, cmd_tx);
+        let _ = cmd_tx.send(BgCommand::DedupeList {
+            music_dir: music_root.to_string_lossy().into_owned(),
+            dir,
+        });
+    }
+
+    fn start_comparing(&mut self, tracks: Vec<Track>, cmd_tx: &mpsc::Sender<BgCommand>) {
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        screen.cancel.store(true, Ordering::Relaxed);
+        screen.cancel = Arc::new(AtomicBool::new(false));
+        screen.gen += 1;
+        screen.found = Found::Comparing { done: 0, total: 0 };
+        screen.found_cursor = 0;
+        let _ = cmd_tx.send(BgCommand::FindDuplicates {
+            gen: screen.gen,
+            tracks,
+            threads: comparing_threads(),
+            cancel: screen.cancel.clone(),
+        });
+    }
+
+    pub(super) fn on_dedupe_progress(&mut self, gen: u64, done: usize, total: usize) {
+        if let Some(screen) = self.dedupe.as_mut().filter(|s| s.gen == gen) {
+            if let Found::Comparing { .. } = screen.found {
+                screen.found = Found::Comparing { done, total };
+            }
+        }
+    }
+
+    pub(super) fn on_dedupe_move_progress(&mut self, done: usize) {
+        if let Some(moving) = self.dedupe.as_mut().and_then(|s| s.moving.as_mut()) {
+            moving.done = done;
+        }
+    }
+
+    pub(super) fn on_duplicates_found(&mut self, gen: u64, report: Result<Option<Report>, String>) {
+        let Some(screen) = self.dedupe.as_mut().filter(|s| s.gen == gen) else {
+            return;
+        };
+        // `None`: cancelled, and a newer run or a close follows.
+        let report = match report {
+            Ok(report) => report,
+            Err(why) => {
+                screen.found = Found::Failed(why);
+                return;
+            }
+        };
+        if let Some(report) = report {
+            for pair in &report.unlike {
+                self.sync.log.push(format!(
+                    "duplicates: same tags, different audio: {} / {}",
+                    pair.a.display(),
+                    pair.b.display()
+                ));
+            }
+            screen.found = Found::Ready(report.songs.into_iter().map(FoundSong::new).collect());
+        }
+    }
+
+    pub(super) fn on_dedupe_listed(&mut self, result: Result<(Vec<SetAside>, bool), String>) {
+        let recovered = matches!(result, Ok((_, true)));
+        if let Some(screen) = self.dedupe.as_mut() {
+            screen.aside = match result {
+                Ok((entries, _)) => Aside::Ready(entries),
+                Err(why) => Aside::Failed(why),
+            };
+            if recovered {
+                screen.note = Some((
+                    "The last run was cut off; its files were checked and the library is being rescanned".into(),
+                    false,
+                ));
+            }
+        }
+        if recovered {
+            self.queue_library_reload();
+        }
+    }
+
+    pub(super) fn handle_dedupe_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<BgCommand>) {
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        if let Some(confirm) = screen.confirm.clone() {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    screen.confirm = None;
+                    match confirm {
+                        DedupeConfirm::SetAside { .. } => self.dispatch_set_aside(cmd_tx),
+                        DedupeConfirm::Restore { ids } => self.dispatch_restore(ids, cmd_tx),
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => screen.confirm = None,
+                _ => {}
+            }
+            return;
+        }
+        if screen.moving.is_some() {
+            if key.code == KeyCode::Esc {
+                screen.cancel.store(true, Ordering::Relaxed);
+                screen.note = Some(("Stopping after the song being moved…".into(), false));
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_dedupe(),
+            KeyCode::Tab | KeyCode::BackTab => {
+                screen.tab = match screen.tab {
+                    DedupeTab::Found => DedupeTab::SetAside,
+                    DedupeTab::SetAside => DedupeTab::Found,
+                };
+            }
+            KeyCode::Char('A') => {
+                if let Some(lib) = self.library.as_ref() {
+                    let tracks = lib.all_tracks().cloned().collect();
+                    screen.label = "the whole library".into();
+                    screen.tab = DedupeTab::Found;
+                    self.start_comparing(tracks, cmd_tx);
+                }
+            }
+            _ => match screen.tab {
+                DedupeTab::Found => self.handle_dedupe_found_key(key),
+                DedupeTab::SetAside => self.handle_dedupe_aside_key(key),
+            },
+        }
+    }
+
+    fn handle_dedupe_found_key(&mut self, key: KeyEvent) {
+        let blocked = self.move_blocked();
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        let rows = screen.found_rows();
+        let row = rows.get(screen.found_cursor).copied();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                screen.found_cursor = screen.found_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                screen.found_cursor = (screen.found_cursor + 1).min(rows.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => screen.found_cursor = screen.found_cursor.saturating_sub(10),
+            KeyCode::PageDown => {
+                screen.found_cursor = (screen.found_cursor + 10).min(rows.len().saturating_sub(1));
+            }
+            KeyCode::Char(' ') => {
+                let Some(songs) = screen.songs_mut() else {
+                    return;
+                };
+                match row {
+                    Some(FoundRow::Extra(s, e)) => songs[s].ticked[e] ^= true,
+                    Some(FoundRow::Keep(s)) => {
+                        let all = songs[s].ticked.iter().all(|t| *t);
+                        songs[s].ticked.iter_mut().for_each(|t| *t = !all);
+                    }
+                    None => {}
+                }
+            }
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(FoundRow::Extra(s, e)) = row {
+                    if let Some(songs) = screen.songs_mut() {
+                        let song = &mut songs[s];
+                        song.song.keep_instead(e);
+                        song.ticked.iter_mut().for_each(|t| *t = false);
+                        screen.found_cursor = rows
+                            .iter()
+                            .position(|r| *r == FoundRow::Keep(s))
+                            .unwrap_or(0);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                let (count, bytes) = screen.ticked_totals();
+                if count == 0 {
+                    screen.note = Some(("Nothing is ticked: Space ticks a copy".into(), true));
+                } else if let Some(why) = blocked {
+                    screen.note = Some((why, true));
+                } else {
+                    screen.confirm = Some(DedupeConfirm::SetAside { count, bytes });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_dedupe_aside_key(&mut self, key: KeyEvent) {
+        let blocked = self.move_blocked();
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        let rows: Vec<(u64, u64)> = screen.aside_rows().iter().map(|e| (e.id, e.run)).collect();
+        let cursor = rows.get(screen.aside_cursor).copied();
+        let last = rows.len().saturating_sub(1);
+        let ask = |screen: &mut DedupeScreen, ids: Vec<u64>| {
+            if ids.is_empty() {
+                return;
+            }
+            match &blocked {
+                Some(why) => screen.note = Some((why.clone(), true)),
+                None => screen.confirm = Some(DedupeConfirm::Restore { ids }),
+            }
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                screen.aside_cursor = screen.aside_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                screen.aside_cursor = (screen.aside_cursor + 1).min(last);
+            }
+            KeyCode::PageUp => screen.aside_cursor = screen.aside_cursor.saturating_sub(10),
+            KeyCode::PageDown => screen.aside_cursor = (screen.aside_cursor + 10).min(last),
+            KeyCode::Char(' ') => {
+                if let Some((id, _)) = cursor {
+                    if !screen.aside_ticked.remove(&id) {
+                        screen.aside_ticked.insert(id);
+                    }
+                }
+            }
+            KeyCode::Char('r') => {
+                let ids = if screen.aside_ticked.is_empty() {
+                    cursor.map(|(id, _)| id).into_iter().collect()
+                } else {
+                    rows.iter()
+                        .map(|(id, _)| *id)
+                        .filter(|id| screen.aside_ticked.contains(id))
+                        .collect()
+                };
+                ask(screen, ids);
+            }
+            KeyCode::Char('u') => {
+                let newest = rows.first().map(|(_, run)| *run);
+                let ids = rows
+                    .iter()
+                    .filter(|(_, run)| Some(*run) == newest)
+                    .map(|(id, _)| *id)
+                    .collect();
+                ask(screen, ids);
+            }
+            _ => {}
+        }
+    }
+
+    /// Why no file may move right now, or `None`. A transfer to the device
+    /// is reading the library.
+    fn move_blocked(&self) -> Option<String> {
+        matches!(self.sync.status, SyncStatus::Running { .. })
+            .then(|| "Wait for the device transfer to finish".to_string())
+    }
+
+    /// Files that must not move: the one playing, and one being split.
+    fn files_in_use(&self) -> HashSet<PathBuf> {
+        let splitting = matches!(self.stems.status, StemStatus::Separating { .. })
+            .then(|| self.stems.for_path.clone())
+            .flatten();
+        [
+            self.playing_track_path(),
+            splitting,
+            self.stems.pending_path.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .collect()
+    }
+
+    fn dispatch_set_aside(&mut self, cmd_tx: &mpsc::Sender<BgCommand>) {
+        let in_use = self.files_in_use();
+        let fingerprint = self.scan_fingerprint;
+        let playlists = self.playlists.clone();
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        let Found::Ready(songs) = &screen.found else {
+            return;
+        };
+        let mut held = 0;
+        let chosen: Vec<Song> = songs
+            .iter()
+            .filter(|s| !in_use.contains(&s.song.keep.path))
+            .filter_map(|s| {
+                let extras: Vec<_> = s
+                    .song
+                    .extras
+                    .iter()
+                    .zip(&s.ticked)
+                    .filter(|(_, ticked)| **ticked)
+                    .filter(|(e, _)| {
+                        let free = !in_use.contains(&e.copy.path);
+                        held += usize::from(!free);
+                        free
+                    })
+                    .map(|(e, _)| e.clone())
+                    .collect();
+                (!extras.is_empty()).then(|| Song {
+                    keep: s.song.keep.clone(),
+                    extras,
+                })
+            })
+            .collect();
+        if held > 0 {
+            screen.note = Some((
+                format!("{held} copy(ies) left alone: playing or being split"),
+                false,
+            ));
+        }
+        if chosen.is_empty() {
+            return;
+        }
+        screen.cancel = Arc::new(AtomicBool::new(false));
+        let total = chosen.iter().map(|s| s.extras.len()).sum();
+        screen.moving = Some(Moving {
+            restoring: false,
+            done: 0,
+            total,
+        });
+        let _ = cmd_tx.send(BgCommand::DedupeSetAside {
+            songs: chosen,
+            playlists,
+            music_dir: screen.music_root.to_string_lossy().into_owned(),
+            dir: screen.dir.clone(),
+            fingerprint,
+            cancel: screen.cancel.clone(),
+        });
+    }
+
+    fn dispatch_restore(&mut self, ids: Vec<u64>, cmd_tx: &mpsc::Sender<BgCommand>) {
+        let fingerprint = self.scan_fingerprint;
+        let playlists = self.playlists.clone();
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        screen.moving = Some(Moving {
+            restoring: true,
+            done: 0,
+            total: ids.len(),
+        });
+        let _ = cmd_tx.send(BgCommand::DedupeRestore {
+            ids,
+            playlists,
+            music_dir: screen.music_root.to_string_lossy().into_owned(),
+            dir: screen.dir.clone(),
+            fingerprint,
+        });
+    }
+
+    /// A set-aside or restore run finished on the worker.
+    pub(super) fn on_dedupe_done(
+        &mut self,
+        restoring: bool,
+        result: Result<Box<DedupeDone>, String>,
+    ) {
+        let done = match result {
+            Ok(done) => done,
+            Err(why) => {
+                if let Some(screen) = self.dedupe.as_mut() {
+                    screen.moving = None;
+                    screen.note = Some((format!("Nothing was moved: {why}"), true));
+                } else {
+                    self.set_toast(format!("Duplicates: nothing was moved: {why}"), true);
+                }
+                return;
+            }
+        };
+        let DedupeDone {
+            outcome,
+            playlists,
+            listed,
+            library,
+        } = *done;
+
+        self.playlists = playlists;
+        self.persist_playlists();
+        self.follow_moved_files(&paths_to_follow(&outcome, restoring));
+        match library {
+            Ok(lib) => self.install_reread_library(lib),
+            Err(why) => {
+                self.queue_library_reload();
+                self.sync
+                    .log
+                    .push(format!("duplicates: library reread failed: {why}"));
+            }
+        }
+        for (path, why) in &outcome.skipped {
+            self.sync
+                .log
+                .push(format!("duplicates: left {}: {why}", path.display()));
+        }
+        for why in &outcome.sidecar_errors {
+            self.sync.log.push(format!("duplicates: {why}"));
+        }
+        let moved = outcome.entries.len();
+        let mut note = if restoring {
+            format!("Restored {moved} copy(ies)")
+        } else {
+            let bytes: u64 = outcome.entries.iter().map(|e| e.stamp.size).sum();
+            format!(
+                "Set aside {moved} copy(ies), {}",
+                super::format_bytes_compact(bytes)
+            )
+        };
+        let mut is_error = false;
+        if !outcome.skipped.is_empty() {
+            note += &format!(
+                ", {} left where they were (see log, L)",
+                outcome.skipped.len()
+            );
+            is_error = true;
+        }
+        if let Some(why) = &outcome.stopped {
+            note += &format!("; stopped: {why}");
+        }
+        if let Some(why) = &outcome.ids_unsaved {
+            note += &format!("; track IDs not saved ({why}), repaired next time");
+            is_error = true;
+        }
+        let Some(screen) = self.dedupe.as_mut() else {
+            self.set_toast(note, is_error);
+            return;
+        };
+        screen.moving = None;
+        screen.note = Some((note, is_error));
+        screen.aside = match listed {
+            Ok(entries) => Aside::Ready(entries),
+            Err(why) => Aside::Failed(why),
+        };
+        screen.aside_ticked.clear();
+        screen.aside_cursor = 0;
+        if !restoring {
+            drop_moved(screen, &outcome);
+        }
+    }
+
+    pub(super) fn close_dedupe(&mut self) {
+        if let Some(screen) = self.dedupe.take() {
+            screen.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Where each path the app holds should point after a run: a copy set
+/// aside is played and synced as the copy that was kept.
+fn paths_to_follow(
+    outcome: &zytunes::dedupe::Outcome,
+    restoring: bool,
+) -> HashMap<PathBuf, PathBuf> {
+    let mut map: HashMap<PathBuf, PathBuf> = outcome.moves.iter().cloned().collect();
+    if !restoring {
+        for entry in &outcome.entries {
+            let kept = zytunes::tag_ops::moved_path(&entry.kept, &map);
+            map.insert(entry.from.clone(), kept);
+        }
+    }
+    map
+}
+
+/// Take the copies that moved off the Found tab, and follow a kept copy
+/// that took a plain name.
+fn drop_moved(screen: &mut DedupeScreen, outcome: &zytunes::dedupe::Outcome) {
+    let gone: HashSet<&Path> = outcome.entries.iter().map(|e| e.from.as_path()).collect();
+    let renamed: HashMap<&Path, &Path> = outcome
+        .entries
+        .iter()
+        .filter_map(|e| e.kept_renamed.as_ref())
+        .map(|(from, to)| (from.as_path(), to.as_path()))
+        .collect();
+    let Some(songs) = screen.songs_mut() else {
+        return;
+    };
+    for song in songs.iter_mut() {
+        let mut ticked = song.ticked.iter();
+        let mut extras = std::mem::take(&mut song.song.extras);
+        let mut keep_ticks = Vec::new();
+        extras.retain(|e| {
+            let tick = *ticked.next().unwrap_or(&false);
+            let stays = !gone.contains(e.copy.path.as_path());
+            if stays {
+                keep_ticks.push(tick);
+            }
+            stays
+        });
+        song.song.extras = extras;
+        song.ticked = keep_ticks;
+        if let Some(to) = renamed.get(song.song.keep.path.as_path()) {
+            song.song.keep.path = to.to_path_buf();
+        }
+    }
+    songs.retain(|s| !s.song.extras.is_empty());
+    let rows = screen.found_rows().len();
+    screen.found_cursor = screen.found_cursor.min(rows.saturating_sub(1));
+}
+
+/// `Artist / Album` when the tracks are one album, else the artist.
+fn scope_label(tracks: &[Track]) -> String {
+    let first = &tracks[0];
+    let one_album = tracks
+        .iter()
+        .all(|t| t.album.eq_ignore_ascii_case(&first.album));
+    if one_album {
+        format!("{} / {}", first.grouping_artist(), first.album)
+    } else {
+        first.grouping_artist().to_string()
+    }
+}
+
+impl App {
+    /// Whether `U` may open the screen from where the user is.
+    pub(super) fn may_open_dedupe(&self) -> bool {
+        self.browse_mode == BrowseMode::Library && self.library.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::QueuedItem;
+    use crate::background::SyncItem;
+    use zytunes::cache::FileFingerprint;
+    use zytunes::dedupe::{Doubt, Extra, Outcome, SongFile};
+
+    fn file(path: &str, id: u64) -> SongFile {
+        SongFile {
+            track: Track {
+                id,
+                name: "Song".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                location: Some(path.into()),
+                ..Default::default()
+            },
+            path: PathBuf::from(path),
+            stamp: FileFingerprint {
+                mtime_secs: 1,
+                size: 1_000_000,
+            },
+            audio: None,
+            has_art: false,
+        }
+    }
+
+    fn extra(copy: SongFile, doubts: Vec<Doubt>) -> Extra {
+        Extra {
+            copy,
+            similarity: None,
+            doubts,
+            kept_lacks: vec![],
+        }
+    }
+
+    /// The screen open on two songs: `/m/A/B/1.flac` kept over a certain
+    /// copy and a doubtful one, and `/m/A/B/2.flac` over one copy.
+    fn app_with_found() -> App {
+        let mut app = App::new();
+        let songs = vec![
+            Song {
+                keep: file("/m/A/B/1.flac", 1),
+                extras: vec![
+                    extra(file("/m/A/B/1.mp3", 2), vec![]),
+                    extra(file("/m/A/B/1 (2).mp3", 3), vec![Doubt::HardToRank]),
+                ],
+            },
+            Song {
+                keep: file("/m/A/B/2.flac", 4),
+                extras: vec![extra(file("/m/A/B/2.mp3", 5), vec![])],
+            },
+        ];
+        app.dedupe = Some(DedupeScreen {
+            tab: DedupeTab::Found,
+            label: "A / B".into(),
+            found: Found::Ready(songs.into_iter().map(FoundSong::new).collect()),
+            found_cursor: 0,
+            aside: Aside::Ready(vec![]),
+            aside_cursor: 0,
+            aside_ticked: HashSet::new(),
+            confirm: None,
+            moving: None,
+            note: None,
+            dir: PathBuf::from("/Duplicates"),
+            music_root: PathBuf::from("/m"),
+            cancel: Arc::new(AtomicBool::new(false)),
+            gen: 1,
+        });
+        app
+    }
+
+    fn press(app: &mut App, tx: &mpsc::Sender<BgCommand>, keys: &[KeyCode]) {
+        for code in keys {
+            app.handle_dedupe_key(KeyEvent::from(*code), tx);
+        }
+    }
+
+    fn sent_songs(rx: &mpsc::Receiver<BgCommand>) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let Ok(BgCommand::DedupeSetAside { songs, .. }) = rx.try_recv() else {
+            panic!("no set-aside was sent");
+        };
+        songs
+            .into_iter()
+            .map(|s| {
+                (
+                    s.keep.path,
+                    s.extras.into_iter().map(|e| e.copy.path).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_certain_copies_start_ticked_and_nothing_moves_unconfirmed() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        assert_eq!(app.dedupe.as_ref().unwrap().ticked_totals(), (2, 2_000_000));
+        press(&mut app, &tx, &[KeyCode::Enter]);
+        assert!(rx.try_recv().is_err(), "Enter only asks");
+        press(
+            &mut app,
+            &tx,
+            &[KeyCode::Char('n'), KeyCode::Enter, KeyCode::Char('y')],
+        );
+        assert_eq!(
+            sent_songs(&rx),
+            [
+                ("/m/A/B/1.flac".into(), vec!["/m/A/B/1.mp3".into()]),
+                ("/m/A/B/2.flac".into(), vec!["/m/A/B/2.mp3".into()]),
+            ]
+        );
+        let screen = app.dedupe.as_ref().unwrap();
+        assert!(screen.moving.is_some());
+        press(&mut app, &tx, &[KeyCode::Esc]);
+        assert!(
+            app.dedupe.is_some(),
+            "Esc while moving stops it, not the screen"
+        );
+    }
+
+    #[test]
+    fn space_ticks_a_copy_or_a_whole_song() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        // Keep row of song 1: ticks both, then unticks both.
+        press(&mut app, &tx, &[KeyCode::Char(' ')]);
+        assert_eq!(app.dedupe.as_ref().unwrap().ticked_totals().0, 3);
+        press(&mut app, &tx, &[KeyCode::Char(' ')]);
+        assert_eq!(app.dedupe.as_ref().unwrap().ticked_totals().0, 1);
+        // Down to song 2's copy and untick it: nothing left.
+        press(
+            &mut app,
+            &tx,
+            &[KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Down],
+        );
+        press(&mut app, &tx, &[KeyCode::Char(' '), KeyCode::Enter]);
+        assert!(app.dedupe.as_ref().unwrap().confirm.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn choosing_another_copy_to_keep_unticks_the_song() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        press(&mut app, &tx, &[KeyCode::Down, KeyCode::Right]);
+        let screen = app.dedupe.as_ref().unwrap();
+        let Found::Ready(songs) = &screen.found else {
+            panic!()
+        };
+        assert_eq!(songs[0].song.keep.path, Path::new("/m/A/B/1.mp3"));
+        assert!(songs[0].ticked.iter().all(|t| !t));
+        assert!(songs[0]
+            .song
+            .extras
+            .iter()
+            .all(|e| e.doubts == [Doubt::KeptByHand]));
+        assert_eq!(
+            screen.found_cursor, 0,
+            "the cursor follows to the kept copy"
+        );
+        press(
+            &mut app,
+            &tx,
+            &[
+                KeyCode::Down,
+                KeyCode::Char(' '),
+                KeyCode::Enter,
+                KeyCode::Enter,
+            ],
+        );
+        assert_eq!(
+            sent_songs(&rx)[0],
+            ("/m/A/B/1.mp3".into(), vec!["/m/A/B/1.flac".into()])
+        );
+    }
+
+    #[test]
+    fn a_file_playing_or_being_split_is_left_alone() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        app.stems.pending_path = Some("/m/A/B/1.mp3".into());
+        press(&mut app, &tx, &[KeyCode::Enter, KeyCode::Enter]);
+        assert_eq!(
+            sent_songs(&rx),
+            [("/m/A/B/2.flac".into(), vec!["/m/A/B/2.mp3".into()])]
+        );
+        // The same file as the copy to keep: its song is left alone.
+        let mut app = app_with_found();
+        app.stems.pending_path = Some("/m/A/B/2.flac".into());
+        press(&mut app, &tx, &[KeyCode::Enter, KeyCode::Enter]);
+        assert_eq!(sent_songs(&rx).len(), 1);
+    }
+
+    #[test]
+    fn nothing_moves_during_a_device_transfer() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        app.sync.status = SyncStatus::Running {
+            current: 0,
+            total: 1,
+        };
+        press(&mut app, &tx, &[KeyCode::Enter]);
+        assert!(app.dedupe.as_ref().unwrap().confirm.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn entry(id: u64, run: u64, from: &str, kept: &str) -> SetAside {
+        SetAside {
+            id,
+            run,
+            from: from.into(),
+            at: Path::new("/Duplicates").join(from.trim_start_matches("/m/")),
+            stamp: FileFingerprint {
+                mtime_secs: 1,
+                size: 1_000_000,
+            },
+            track_id: 2,
+            artist: "A".into(),
+            album: "B".into(),
+            title: "Song".into(),
+            kept_id: 1,
+            kept: kept.into(),
+            kept_renamed: None,
+            playlists: vec![],
+        }
+    }
+
+    #[test]
+    fn a_finished_run_points_the_app_at_the_kept_copies() {
+        let mut app = app_with_found();
+        app.sync.queue.push(QueuedItem {
+            label: "B".into(),
+            tracks: vec![SyncItem {
+                artist: "A".into(),
+                album: "B".into(),
+                name: "Song".into(),
+                location: "/m/A/B/1.mp3".into(),
+                track_number: None,
+                genre: None,
+                overwrite_targets: vec![],
+            }],
+        });
+        let mut playlists = zytunes::playlist_store::PlaylistStore::new();
+        let mut list = zytunes::playlist::Playlist::new_manual("x");
+        list.track_ids = vec![1];
+        playlists.add(list);
+        let set = entry(0, 5, "/m/A/B/1.mp3", "/m/A/B/1.flac");
+        let outcome = Outcome {
+            moves: vec![(set.from.clone(), set.at.clone())],
+            entries: vec![set.clone()],
+            ..Default::default()
+        };
+        app.on_dedupe_done(
+            false,
+            Ok(Box::new(DedupeDone {
+                outcome,
+                playlists,
+                listed: Ok(vec![set]),
+                library: Err("reread failed".into()),
+            })),
+        );
+        assert_eq!(app.sync.queue[0].tracks[0].location, "/m/A/B/1.flac");
+        assert_eq!(app.playlists.playlists()[0].track_ids, [1]);
+        let screen = app.dedupe.as_ref().unwrap();
+        assert!(screen.moving.is_none());
+        assert_eq!(
+            screen.note.as_ref().unwrap().0,
+            "Set aside 1 copy(ies), 976.6 KB"
+        );
+        let Found::Ready(songs) = &screen.found else {
+            panic!()
+        };
+        assert_eq!(
+            songs[0].song.extras.len(),
+            1,
+            "the moved copy is off the list"
+        );
+        assert_eq!(songs[0].ticked, [false]);
+        assert!(matches!(&screen.aside, Aside::Ready(e) if e.len() == 1));
+        // The failed reread asks for a full scan.
+        assert!(app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::LoadLibrary { .. })));
+    }
+
+    #[test]
+    fn restore_takes_the_ticked_entries_or_the_last_run() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        let screen = app.dedupe.as_mut().unwrap();
+        screen.tab = DedupeTab::SetAside;
+        screen.aside = Aside::Ready(vec![
+            entry(0, 5, "/m/A/B/1.mp3", "/m/A/B/1.flac"),
+            entry(1, 9, "/m/A/B/2.mp3", "/m/A/B/2.flac"),
+            entry(2, 9, "/m/A/B/3.mp3", "/m/A/B/3.flac"),
+        ]);
+        let restored = |rx: &mpsc::Receiver<BgCommand>| match rx.try_recv() {
+            Ok(BgCommand::DedupeRestore { ids, .. }) => ids,
+            _ => panic!("no restore was sent"),
+        };
+        press(&mut app, &tx, &[KeyCode::Char('u'), KeyCode::Char('y')]);
+        assert_eq!(restored(&rx), [1, 2]);
+        app.dedupe.as_mut().unwrap().moving = None;
+        // Rows are newest run first: 1, 2, then 0.
+        press(
+            &mut app,
+            &tx,
+            &[KeyCode::Down, KeyCode::Down, KeyCode::Char(' ')],
+        );
+        press(
+            &mut app,
+            &tx,
+            &[KeyCode::Up, KeyCode::Up, KeyCode::Char(' ')],
+        );
+        press(&mut app, &tx, &[KeyCode::Char('r'), KeyCode::Enter]);
+        assert_eq!(restored(&rx), [1, 0]);
+    }
+
+    #[test]
+    fn a_stale_or_failed_comparison_does_not_land() {
+        let mut app = app_with_found();
+        app.on_duplicates_found(7, Err("boom".into()));
+        assert!(matches!(
+            app.dedupe.as_ref().unwrap().found,
+            Found::Ready(_)
+        ));
+        app.on_duplicates_found(1, Err("boom".into()));
+        assert!(matches!(&app.dedupe.as_ref().unwrap().found, Found::Failed(w) if w == "boom"));
+    }
+}

@@ -57,6 +57,11 @@
 # Default: ~/zytunes-dump
 # dump_dir = "/Users/you/zytunes-dump"
 
+# Where the Duplicates screen (`U`) sets extra copies aside. Must not be
+# inside music_dir. Default: Duplicates beside music_dir, which has to be
+# on the same drive (set this to allow another one).
+# dedupe_dir = "/Users/you/Duplicates"
+
 # Now-playing soundbar. Omit the key to follow the active theme.
 # `W` overrides until you pick a theme again.
 # "meters" | "eq" | "mirror" | "pulse" | "dots"

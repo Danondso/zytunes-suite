@@ -1,3 +1,4 @@
+mod dedupe;
 mod disc;
 mod metadata;
 mod util;
@@ -295,6 +296,10 @@ pub fn draw(f: &mut Frame, app: &App) {
         if let Some((msg, _, is_error)) = toast {
             draw_toast(f, app, msg, *is_error);
         }
+    }
+
+    if app.dedupe.is_some() {
+        dedupe::draw_dedupe(f, app);
     }
 
     // CD import overlay — drawn last so it sits on top of everything.
@@ -2863,6 +2868,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  I           Show track info (TrackList panel)",
         "  m           MusicBrainz tag manager (Albums / TrackList)",
         "  F           File + enrich (inbox / artist / album)",
+        "  U           Duplicates: find second copies, set them aside, put them back",
         "",
         "  Sync",
         "  a           Add track to queue",

@@ -89,6 +89,9 @@ pub enum Doubt {
     TitlesDiffer,
     /// Two lossy codecs whose bitrates do not settle which sounds better.
     HardToRank,
+    /// The user picked another copy to keep. Each copy was compared with
+    /// the one first picked, not with this one.
+    KeptByHand,
 }
 
 impl fmt::Display for Doubt {
@@ -116,6 +119,7 @@ impl fmt::Display for Doubt {
             }
             Doubt::TitlesDiffer => write!(f, "same audio under another title"),
             Doubt::HardToRank => write!(f, "bitrates do not say which sounds better"),
+            Doubt::KeptByHand => write!(f, "you chose the copy to keep; tick to confirm"),
         }
     }
 }
@@ -134,6 +138,26 @@ pub struct Extra {
 impl Extra {
     pub fn is_certain(&self) -> bool {
         self.doubts.is_empty()
+    }
+}
+
+impl Song {
+    /// Keep the extra at `index` instead. No copy has been compared with
+    /// it, so none stays certain.
+    pub fn keep_instead(&mut self, index: usize) {
+        let Some(extra) = self.extras.get_mut(index) else {
+            return;
+        };
+        std::mem::swap(&mut self.keep, &mut extra.copy);
+        for extra in &mut self.extras {
+            extra.similarity = None;
+            extra.doubts = vec![Doubt::KeptByHand];
+            extra.kept_lacks = lacking(&self.keep, &extra.copy);
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.keep.track.name
     }
 }
 
