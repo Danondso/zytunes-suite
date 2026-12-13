@@ -95,10 +95,7 @@ const MODALS: &[Modal] = &[
     },
     Modal {
         open: |a| a.dedupe.is_some(),
-        handle: |a, k, tx| {
-            a.handle_dedupe_key(k, tx);
-            true
-        },
+        handle: |a, k, tx| a.handle_dedupe_key(k, tx),
     },
     Modal {
         open: |a| a.tag_manager.is_some(),

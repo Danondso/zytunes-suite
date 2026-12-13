@@ -266,7 +266,10 @@ impl App {
         };
         screen.cancel.store(true, Ordering::Relaxed);
         screen.cancel = Arc::new(AtomicBool::new(false));
-        screen.gen += 1;
+        // From the app, not the screen: a run a closed screen started can
+        // still report, and a reopened screen must not take it for its own.
+        self.dedupe_gen += 1;
+        screen.gen = self.dedupe_gen;
         screen.found = Found::Comparing { done: 0, total: 0 };
         screen.found_cursor = 0;
         let cmd = BgCommand::FindDuplicates {
@@ -385,21 +388,29 @@ impl App {
                 return;
             }
         };
-        if let Some(report) = report {
-            if let (true, Some(forward)) = (report.songs.is_empty(), screen.stepping) {
+        let Some(report) = report else {
+            return;
+        };
+        for pair in &report.unlike {
+            self.sync.log.push(format!(
+                "duplicates: same tags, different audio: {} / {}",
+                pair.a.display(),
+                pair.b.display()
+            ));
+        }
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        let nothing = report.songs.is_empty();
+        // Stored before stepping on: with no artist left, this is what the
+        // screen shows.
+        screen.found = Found::Ready(report.songs.into_iter().map(FoundSong::new).collect());
+        match screen.stepping {
+            Some(forward) if nothing => {
                 let quiet = screen.quiet_end;
                 self.step_artist(forward, quiet, None);
-                return;
             }
-            screen.stepping = None;
-            for pair in &report.unlike {
-                self.sync.log.push(format!(
-                    "duplicates: same tags, different audio: {} / {}",
-                    pair.a.display(),
-                    pair.b.display()
-                ));
-            }
-            screen.found = Found::Ready(report.songs.into_iter().map(FoundSong::new).collect());
+            _ => screen.stepping = None,
         }
     }
 
@@ -422,7 +433,26 @@ impl App {
         }
     }
 
-    pub(super) fn handle_dedupe_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<BgCommand>) {
+    /// `false` for a key the screen leaves to the rest of the app.
+    pub(super) fn handle_dedupe_key(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &mpsc::Sender<BgCommand>,
+    ) -> bool {
+        use crossterm::event::KeyModifiers;
+        // The quit hatch works here too.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        if key.code == KeyCode::Char('L') {
+            self.dump_log_to_file();
+            return true;
+        }
+        self.handle_dedupe_screen_key(key, cmd_tx);
+        true
+    }
+
+    fn handle_dedupe_screen_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<BgCommand>) {
         let Some(screen) = self.dedupe.as_mut() else {
             return;
         };
@@ -777,8 +807,8 @@ impl App {
         let mut held = 0;
         let chosen: Vec<Song> = songs
             .iter()
-            .filter(|s| !in_use.contains(&s.song.keep.path))
             .filter_map(|s| {
+                let kept_in_use = in_use.contains(&s.song.keep.path);
                 let extras: Vec<_> = s
                     .song
                     .extras
@@ -786,7 +816,7 @@ impl App {
                     .zip(&s.ticked)
                     .filter(|(_, ticked)| **ticked)
                     .filter(|(e, _)| {
-                        let free = !in_use.contains(&e.copy.path);
+                        let free = !kept_in_use && !in_use.contains(&e.copy.path);
                         held += usize::from(!free);
                         free
                     })
@@ -800,8 +830,10 @@ impl App {
             .collect();
         if held > 0 {
             screen.note = Some((
-                format!("{held} copy(ies) left alone: playing or being split"),
-                false,
+                format!(
+                    "{held} copy(ies) left alone: it or its kept copy is playing or being split"
+                ),
+                chosen.is_empty(),
             ));
         }
         if chosen.is_empty() {
@@ -1253,11 +1285,14 @@ mod tests {
             sent_songs(&rx),
             [("/m/A/B/2.flac".into(), vec!["/m/A/B/2.mp3".into()])]
         );
-        // The same file as the copy to keep: its song is left alone.
+        // The same file as the copy to keep: its song is left alone, and
+        // says so.
         let mut app = app_with_found();
         app.stems.pending_path = Some("/m/A/B/2.flac".into());
         press(&mut app, &tx, &[KeyCode::Enter, KeyCode::Enter]);
         assert_eq!(sent_songs(&rx).len(), 1);
+        let note = &app.dedupe.as_ref().unwrap().note.as_ref().unwrap().0;
+        assert!(note.starts_with("1 copy(ies) left alone"), "{note}");
     }
 
     #[test]
@@ -1491,6 +1526,10 @@ mod tests {
             screen.note.as_ref().unwrap().0,
             "No artist after E has a second copy"
         );
+        assert!(
+            matches!(&screen.found, Found::Ready(songs) if songs.is_empty()),
+            "E's empty result shows, not \"Comparing…\""
+        );
         // Back from E: D is the previous artist with copies by its tags.
         press(&mut app, &tx, &[KeyCode::Char('[')]);
         assert_eq!(compared(&mut app, &rx), "D");
@@ -1678,6 +1717,47 @@ mod tests {
         app.dedupe.as_mut().unwrap().previewing = None;
         press(&mut app, &tx, &[KeyCode::Down, KeyCode::Char('p')]);
         assert_eq!(audio(&mut app).last().unwrap(), "play /m/A/B/1.mp3");
+    }
+
+    #[test]
+    fn a_reopened_screen_ignores_a_comparison_the_last_one_started() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_artists();
+        app.dedupe = None;
+        let started = |rx: &mpsc::Receiver<BgCommand>| {
+            rx.try_iter()
+                .find_map(|c| match c {
+                    BgCommand::FindDuplicates { gen, .. } => Some(gen),
+                    _ => None,
+                })
+                .expect("a comparison was started")
+        };
+        app.sidebar_selected = 0;
+        app.open_dedupe(&tx);
+        let old = started(&rx);
+        app.close_dedupe();
+        app.open_dedupe(&tx);
+        let new = started(&rx);
+        assert_ne!(old, new);
+        let mut stale = Report::default();
+        stale.songs.push(Song {
+            keep: file("/m/Z/1.flac", 1),
+            extras: vec![extra(file("/m/Z/1.mp3", 2), vec![])],
+        });
+        app.on_duplicates_found(old, Ok(Some(stale)));
+        assert!(matches!(
+            app.dedupe.as_ref().unwrap().found,
+            Found::Comparing { .. }
+        ));
+    }
+
+    #[test]
+    fn ctrl_c_still_quits_from_the_screen() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app_with_found();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL);
+        assert!(!app.handle_dedupe_key(ctrl_c, &tx), "left to the quit key");
+        assert!(app.handle_dedupe_key(KeyEvent::from(KeyCode::Down), &tx));
     }
 
     #[test]

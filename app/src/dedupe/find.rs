@@ -142,8 +142,6 @@ impl Extra {
 }
 
 impl Song {
-    /// Keep the extra at `index` instead. No copy has been compared with
-    /// it, so none stays certain.
     /// Keep the extra at `index` instead; the copy kept until now takes
     /// its place. That pair was compared, so what was found about it
     /// stands (a ranking doubt does not: the user has ranked them). The

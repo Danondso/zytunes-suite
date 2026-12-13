@@ -1568,6 +1568,9 @@ pub struct App {
     pub tag_manager: Option<TagManagerOverlay>,
     /// The Duplicates screen (`U`); `Some` = open.
     pub dedupe: Option<DedupeScreen>,
+    /// The last comparing run's number. Kept here, not on the screen, so
+    /// it only ever goes up.
+    pub dedupe_gen: u64,
     /// `dedupe_dir` from config, checked when the screen opens
     /// (`zytunes::dedupe::resolve_dir`).
     pub dedupe_dir: Option<String>,
@@ -1765,6 +1768,7 @@ impl App {
             music_dir_cache: None, // overwritten below from config
             dump_dir: None,        // overwritten below from config
             dedupe: None,
+            dedupe_gen: 0,
             dedupe_dir: None, // overwritten below from config
             tag_manager: None,
             pending_audio_commands: Vec::new(),

@@ -263,6 +263,7 @@ Inside the import overlay:
 | `Enter` | Found: set the ticked copies aside, after a confirm. When the screen is on an artist, a clean run then goes on to the next artist that has copies; a run that left a file behind raises an alert and stays |
 | `r` | Set aside: put the ticked entries back (the one under the cursor when none is ticked), after a confirm |
 | `u` | Set aside: put the whole last run back, after a confirm |
+| `L` | Dump the log, as elsewhere: what was left where it was, and why |
 | `Esc` / `q` | Close; while moving, stop after the current song |
 
 **General**
