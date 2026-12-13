@@ -264,7 +264,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Toast overlay. While the tag manager is open the toast is drawn
     // after it instead (see below).
     let toast = app.toast_message.as_ref();
-    if let (Some((msg, _, is_error)), None) = (toast, &app.tag_manager) {
+    if let (Some((msg, _, is_error)), None, None) = (toast, &app.tag_manager, &app.dedupe) {
         draw_toast(f, app, msg, *is_error);
     }
 
@@ -298,8 +298,12 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
     }
 
+    // Like the tag manager's, the screen's alerts go on top of it.
     if app.dedupe.is_some() {
         dedupe::draw_dedupe(f, app);
+        if let Some((msg, _, is_error)) = toast {
+            draw_toast(f, app, msg, *is_error);
+        }
     }
 
     // CD import overlay — drawn last so it sits on top of everything.

@@ -403,6 +403,7 @@ mod tests {
             label: "Toadies".into(),
             artist: Some("Toadies".into()),
             stepping: None,
+            quiet_end: false,
             found: crate::app::Found::Ready(vec![crate::app::FoundSong::for_test(song)]),
             found_cursor: 1,
             aside: crate::app::Aside::Loading,

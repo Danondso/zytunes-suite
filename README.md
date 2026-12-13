@@ -258,7 +258,7 @@ Inside the import overlay:
 | `]` / `s` | Next artist that holds a second copy; artists with none are passed over, first by their tags, then by their audio. The sidebar follows |
 | `[` | Previous artist that holds a second copy |
 | `A` | Compare the whole library |
-| `Enter` | Found: set the ticked copies aside, after a confirm |
+| `Enter` | Found: set the ticked copies aside, after a confirm. When the screen is on an artist, a clean run then goes on to the next artist that has copies; a run that left a file behind raises an alert and stays |
 | `r` | Set aside: put the ticked entries back (the one under the cursor when none is ticked), after a confirm |
 | `u` | Set aside: put the whole last run back, after a confirm |
 | `Esc` / `q` | Close; while moving, stop after the current song |

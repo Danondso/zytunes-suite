@@ -92,6 +92,9 @@ pub struct DedupeScreen {
     /// Stepping to the next artist (`true`) or the previous one: one whose
     /// audio turns out to hold no copies is passed over too.
     pub stepping: Option<bool>,
+    /// The stepping began on its own after a set-aside: reaching the last
+    /// artist then says nothing.
+    pub quiet_end: bool,
     pub found: Found,
     pub found_cursor: usize,
     pub aside: Aside,
@@ -198,6 +201,7 @@ impl App {
             label,
             artist,
             stepping: None,
+            quiet_end: false,
             found: Found::Comparing { done: 0, total: 0 },
             found_cursor: 0,
             aside: Aside::Loading,
@@ -241,7 +245,12 @@ impl App {
     /// `]` / `s` and `[`: show the next (or previous) artist whose tags
     /// suggest a second copy. One whose audio then shows none is passed
     /// over as well ([`Self::on_duplicates_found`]).
-    fn step_artist(&mut self, forward: bool, cmd_tx: Option<&mpsc::Sender<BgCommand>>) {
+    fn step_artist(
+        &mut self,
+        forward: bool,
+        quiet: bool,
+        cmd_tx: Option<&mpsc::Sender<BgCommand>>,
+    ) {
         let (Some(lib), Some(screen)) = (self.library.as_ref(), self.dedupe.as_ref()) else {
             return;
         };
@@ -279,8 +288,12 @@ impl App {
             })
         });
         let screen = self.dedupe.as_mut().expect("checked");
+        screen.quiet_end = quiet;
         let Some((name, tracks)) = next else {
             screen.stepping = None;
+            if quiet {
+                return;
+            }
             let side = if forward { "after" } else { "before" };
             screen.note = Some((
                 format!("No artist {side} {current} has a second copy"),
@@ -338,7 +351,8 @@ impl App {
         };
         if let Some(report) = report {
             if let (true, Some(forward)) = (report.songs.is_empty(), screen.stepping) {
-                self.step_artist(forward, None);
+                let quiet = screen.quiet_end;
+                self.step_artist(forward, quiet, None);
                 return;
             }
             screen.stepping = None;
@@ -415,8 +429,8 @@ impl App {
                     self.start_comparing(tracks, Some(cmd_tx));
                 }
             }
-            KeyCode::Char(']') | KeyCode::Char('s') => self.step_artist(true, Some(cmd_tx)),
-            KeyCode::Char('[') => self.step_artist(false, Some(cmd_tx)),
+            KeyCode::Char(']') | KeyCode::Char('s') => self.step_artist(true, false, Some(cmd_tx)),
+            KeyCode::Char('[') => self.step_artist(false, false, Some(cmd_tx)),
             _ => match screen.tab {
                 DedupeTab::Found => self.handle_dedupe_found_key(key),
                 DedupeTab::SetAside => self.handle_dedupe_aside_key(key),
@@ -654,9 +668,8 @@ impl App {
                 if let Some(screen) = self.dedupe.as_mut() {
                     screen.moving = None;
                     screen.note = Some((format!("Nothing was moved: {why}"), true));
-                } else {
-                    self.set_toast(format!("Duplicates: nothing was moved: {why}"), true);
                 }
+                self.set_toast(format!("Duplicates: nothing was moved: {why}"), true);
                 return;
             }
         };
@@ -712,8 +725,14 @@ impl App {
             note += &format!("; track IDs not saved ({why}), repaired next time");
             is_error = true;
         }
+        if !outcome.sidecar_errors.is_empty() {
+            note += ", some cover art stayed behind (see log, L)";
+            is_error = true;
+        }
+        if is_error || self.dedupe.is_none() {
+            self.set_toast(note.clone(), is_error);
+        }
         let Some(screen) = self.dedupe.as_mut() else {
-            self.set_toast(note, is_error);
             return;
         };
         screen.moving = None;
@@ -724,8 +743,15 @@ impl App {
         };
         screen.aside_ticked.clear();
         screen.aside_cursor = 0;
-        if !restoring {
-            drop_moved(screen, &outcome);
+        if restoring {
+            return;
+        }
+        drop_moved(screen, &outcome);
+        // A clean run moves on to the next artist with copies. One that
+        // went wrong, or that the user stopped, stays to be looked at.
+        if !is_error && outcome.stopped.is_none() && screen.artist.is_some() {
+            screen.note = None;
+            self.step_artist(true, true, None);
         }
     }
 
@@ -867,6 +893,7 @@ mod tests {
             label: "A / B".into(),
             artist: Some("A".into()),
             stepping: None,
+            quiet_end: false,
             found: Found::Ready(songs.into_iter().map(FoundSong::new).collect()),
             found_cursor: 0,
             aside: Aside::Ready(vec![]),
@@ -1042,6 +1069,8 @@ mod tests {
     #[test]
     fn a_finished_run_points_the_app_at_the_kept_copies() {
         let mut app = app_with_found();
+        // Opened on the whole library: there is no next artist to go to.
+        app.dedupe.as_mut().unwrap().artist = None;
         app.sync.queue.push(QueuedItem {
             label: "B".into(),
             tracks: vec![SyncItem {
@@ -1237,6 +1266,63 @@ mod tests {
         // Back from E: D is the previous artist with copies by its tags.
         press(&mut app, &tx, &[KeyCode::Char('[')]);
         assert_eq!(compared(&mut app, &rx), "D");
+    }
+
+    fn moved(app: &mut App, outcome: Outcome) {
+        let listed = Ok(outcome.entries.clone());
+        app.on_dedupe_done(
+            false,
+            Ok(Box::new(DedupeDone {
+                outcome,
+                playlists: Default::default(),
+                listed,
+                library: Err("not reread here".into()),
+            })),
+        );
+    }
+
+    #[test]
+    fn a_clean_set_aside_moves_on_quietly_and_a_bad_one_stays() {
+        let rx = mpsc::channel::<BgCommand>().1;
+        let mut app = app_with_artists();
+        let set = entry(0, 5, "/m/A/B/1.mp3", "/m/A/B/1.flac");
+        let clean = || Outcome {
+            entries: vec![set.clone()],
+            ..Default::default()
+        };
+        moved(&mut app, clean());
+        app.pending_bg_commands
+            .retain(|c| !matches!(c, BgCommand::LoadLibrary { .. }));
+        assert_eq!(compared(&mut app, &rx), "B");
+        assert!(app.toast_message.is_none());
+        // At the end, nothing is said.
+        app.dedupe.as_mut().unwrap().artist = Some("E".into());
+        moved(&mut app, clean());
+        app.pending_bg_commands
+            .retain(|c| !matches!(c, BgCommand::LoadLibrary { .. }));
+        assert!(app.pending_bg_commands.is_empty());
+        assert!(app.dedupe.as_ref().unwrap().note.is_none());
+
+        for bad in [
+            Outcome {
+                skipped: vec![("/m/A/B/1.mp3".into(), "changed".into())],
+                ..clean()
+            },
+            Outcome {
+                stopped: Some("cancelled".into()),
+                ..clean()
+            },
+        ] {
+            let mut app = app_with_artists();
+            let stopped = bad.stopped.is_some();
+            moved(&mut app, bad);
+            app.pending_bg_commands
+                .retain(|c| !matches!(c, BgCommand::LoadLibrary { .. }));
+            assert!(app.pending_bg_commands.is_empty(), "it moved on");
+            assert_eq!(app.dedupe.as_ref().unwrap().label, "A / B");
+            // A cancel is the user's own doing: no alert.
+            assert_eq!(app.toast_message.is_some(), !stopped);
+        }
     }
 
     #[test]
