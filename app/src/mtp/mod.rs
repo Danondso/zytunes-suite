@@ -126,6 +126,16 @@ pub trait DeviceSession {
     fn rm(&mut self, device_path: &str) -> Result<(), DeviceError>;
     /// Remove an object by its MTP object ID.
     fn rm_by_id(&mut self, object_id: u32) -> Result<(), DeviceError>;
+    /// The object ID of the one file at `device_path`, for a backend whose
+    /// uploads can land on a path another file already has: removing that
+    /// file by path after the upload could remove the new one instead.
+    /// `Ok(None)`, the default, for a backend whose paths name one file
+    /// each (a GoGear upload is given a free name) or whose tracks always
+    /// carry an ID (iPod). An error when no file, or more than one, could
+    /// be that path.
+    fn object_id_of(&mut self, _device_path: &str) -> Result<Option<u64>, DeviceError> {
+        Ok(None)
+    }
     /// Delete empty artist/album folders under `/Music`. Returns count of folders removed.
     fn cleanup_empty_folders(&mut self) -> Result<usize, DeviceError>;
     /// Query device storage. Returns `(total_bytes, free_bytes)`.

@@ -1004,6 +1004,12 @@ fn acoustid_hits_to_release_hits(
     out
 }
 
+/// Extensions a device track's file can have.
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "wma", "m4a", "m4b", "m4p", "mp4", "aac", "flac", "alac", "wav", "aif", "aiff", "ogg",
+    "opus",
+];
+
 fn parse_device_track_parts(name: &str) -> (String, String, String) {
     let parts: Vec<&str> = name.splitn(3, '/').collect();
     let (artist, album, filename) = match parts.len() {
@@ -1023,11 +1029,14 @@ fn parse_device_track_parts(name: &str) -> (String, String, String) {
             name.to_string(),
         ),
     };
-    let display_name = filename
-        .rfind('.')
-        .map(|pos| &filename[..pos])
-        .unwrap_or(&filename)
-        .to_string();
+    // Only a real extension goes: ZMDB names are titles without one, and
+    // "Mr. Brightside" is not "Mr".
+    let display_name = match filename.rsplit_once('.') {
+        Some((stem, ext)) if AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) => {
+            stem.to_string()
+        }
+        _ => filename,
+    };
     (artist, album, display_name)
 }
 
@@ -6198,7 +6207,8 @@ impl App {
         let mut forward: Vec<SyncItem> = item.tracks.clone();
         let mut overwrite_total = 0usize;
         for it in &mut forward {
-            it.overwrite_targets = find_device_copies(&self.device, &it.artist, &it.name);
+            it.overwrite_targets =
+                find_device_copies(&self.device, &it.artist, &it.album, &it.name);
             overwrite_total += it.overwrite_targets.len();
         }
         if forward.is_empty() {
@@ -6375,7 +6385,8 @@ impl App {
             .collect();
         let mut overwrite_total = 0usize;
         for it in &mut items {
-            it.overwrite_targets = find_device_copies(&self.device, &it.artist, &it.name);
+            it.overwrite_targets =
+                find_device_copies(&self.device, &it.artist, &it.album, &it.name);
             overwrite_total += it.overwrite_targets.len();
         }
         let n = items.len();
@@ -7215,42 +7226,64 @@ fn is_on_device(artist: &str, name: &str, device: &DeviceState) -> bool {
     device.contains_track(&artist_key, &name_key)
 }
 
-/// Find every on-device track whose normalized (artist, name) matches the
-/// supplied pair. Returns `(device_path, object_id)` tuples — used by
-/// `execute_sync` to populate `SyncItem::overwrite_targets` so re-queuing a
-/// track wipes its existing on-device copies (including pre-existing
-/// duplicates) before the new upload lands. Returns an empty vec if the
-/// device isn't connected or the track isn't on it.
-pub fn find_device_copies(device: &DeviceState, artist: &str, name: &str) -> Vec<(String, u64)> {
+/// Find every on-device copy of the track `artist` / `album` / `name`:
+/// the copies a sync of it replaces. Returns `(device_path, object_id)`
+/// tuples, every copy where there are several (earlier sync mistakes), or
+/// none when the device isn't connected or doesn't have it.
+///
+/// The match is exact, ignoring only case, edge punctuation and a leading
+/// track number (`01 Song`): whatever it returns is deleted from the device.
+/// "Song (Live)", another album's "Song", and "Song" inside a longer title
+/// are not copies.
+pub fn find_device_copies(
+    device: &DeviceState,
+    artist: &str,
+    album: &str,
+    name: &str,
+) -> Vec<(String, u64)> {
     if device.status != DeviceStatus::Connected {
         return Vec::new();
     }
     let artist_key = normalize_for_match(artist);
+    let album_key = normalize_for_match(album);
     let name_key = normalize_for_match(name);
-    let stripped_key = normalize_for_match(zytunes::strip_track_number(name.trim()));
+    device
+        .album_tracks
+        .values()
+        .flatten()
+        .filter(|t| {
+            normalize_for_match(&t.artist) == artist_key
+                && normalize_for_match(&t.album) == album_key
+                && device_title_keys(&t.name, &artist_key).contains(&name_key)
+        })
+        .map(|t| (t.device_path.clone(), t.object_id))
+        .collect()
+}
 
-    let mut out = Vec::new();
-    for tracks in device.album_tracks.values() {
-        for t in tracks {
-            if normalize_for_match(&t.artist) != artist_key {
-                continue;
-            }
-            let t_name_key = normalize_for_match(&t.name);
-            let t_stripped_key = normalize_for_match(zytunes::strip_track_number(t.name.trim()));
-            // Bidirectional match — handles filenames with added/stripped
-            // track-number prefixes, matching the same fallback
-            // `DeviceState::contains_track` does for on/off-device tags.
-            let matches = t_name_key == name_key
-                || t_name_key == stripped_key
-                || t_stripped_key == name_key
-                || t_name_key.contains(&name_key)
-                || name_key.contains(&t_name_key);
-            if matches {
-                out.push((t.device_path.clone(), t.object_id));
-            }
+/// The titles a device track's name can stand for: the name itself, and
+/// the name without what a file name adds in front (`01 `, `01. `,
+/// `1-01 `, `01 - `, `Artist - `). Only the device side is stripped: the
+/// library title is the tag, so "7 Rings" is not "Rings".
+fn device_title_keys(name: &str, artist_key: &str) -> Vec<String> {
+    let name = name.trim();
+    let mut keys = vec![normalize_for_match(name)];
+    let mut rest = name;
+    if let Some((number, after)) = rest.split_once(' ') {
+        let is_number = number.chars().any(|c| c.is_ascii_digit())
+            && number
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == '.');
+        if is_number {
+            rest = after.trim_start_matches("- ").trim_start();
+            keys.push(normalize_for_match(rest));
         }
     }
-    out
+    if let Some((who, title)) = rest.split_once(" - ") {
+        if normalize_for_match(who) == artist_key {
+            keys.push(normalize_for_match(title));
+        }
+    }
+    keys
 }
 
 /// Sort a track list for album→track view. Disc number first, then track
@@ -8038,14 +8071,104 @@ mod tests {
         );
         build_match_sets(&mut device);
 
-        let copies = find_device_copies(&device, "Queen", "Bohemian Rhapsody");
+        let copies = find_device_copies(
+            &device,
+            "Queen",
+            "A Night at the Opera",
+            "Bohemian Rhapsody",
+        );
         let mut oids: Vec<u64> = copies.iter().map(|(_, oid)| *oid).collect();
         oids.sort();
         assert_eq!(oids, vec![10, 11], "both duplicate copies must be returned");
 
         // Disconnected device returns no matches even if the index is populated.
         device.status = DeviceStatus::Disconnected;
-        assert!(find_device_copies(&device, "Queen", "Bohemian Rhapsody").is_empty());
+        assert!(find_device_copies(
+            &device,
+            "Queen",
+            "A Night at the Opera",
+            "Bohemian Rhapsody"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn find_device_copies_takes_only_the_same_track() {
+        // Whatever comes back is deleted from the device, so near misses
+        // must not: a live take, a longer title, another album's song.
+        let track = |album: &str, name: &str, id: u64| DeviceTrackInfo {
+            name: name.into(),
+            device_path: format!("/Music/Radiohead/{album}/{name}.mp3"),
+            object_id: id,
+            artist: "Radiohead".into(),
+            album: album.into(),
+            track_number: None,
+            disc_number: None,
+            play_count: None,
+            rating: None,
+            skip_count: None,
+            duration_ms: None,
+        };
+        let mut device = DeviceState::new();
+        device.status = DeviceStatus::Connected;
+        device.album_tracks.insert(
+            ("Radiohead".into(), "Pablo Honey".into()),
+            vec![
+                track("Pablo Honey", "Creep", 1),
+                track("Pablo Honey", "02 creep", 2),
+                track("Pablo Honey", "Creep (Acoustic)", 3),
+                track("Pablo Honey", "Creeping", 4),
+                track("Pablo Honey", "Cree", 5),
+            ],
+        );
+        device.album_tracks.insert(
+            ("Radiohead".into(), "The Best Of".into()),
+            vec![track("The Best Of", "Creep", 6)],
+        );
+        let mut ids: Vec<u64> = find_device_copies(&device, "radiohead", "Pablo Honey", "Creep")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, [1, 2]);
+        let ids: Vec<u64> =
+            find_device_copies(&device, "Radiohead", "Pablo Honey", "Creep (Acoustic)")
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect();
+        assert_eq!(ids, [3]);
+        assert!(find_device_copies(&device, "Radiohead", "OK Computer", "Creep").is_empty());
+    }
+
+    #[test]
+    fn device_titles_are_matched_through_what_file_names_add() {
+        let keys = |name: &str| device_title_keys(name, &normalize_for_match("The Killers"));
+        for name in [
+            "Mr. Brightside",
+            "02 Mr. Brightside",
+            "02. Mr. Brightside",
+            "1-02 Mr. Brightside",
+            "02 - Mr. Brightside",
+            "The Killers - Mr. Brightside",
+            "02 The Killers - Mr. Brightside",
+        ] {
+            assert!(
+                keys(name).contains(&normalize_for_match("Mr. Brightside")),
+                "{name}"
+            );
+        }
+        // The library's own title is never stripped.
+        assert!(!keys("Rings").contains(&normalize_for_match("7 Rings")));
+        assert!(keys("07 7 Rings").contains(&normalize_for_match("7 Rings")));
+        assert!(!keys("Someone - Mr. Brightside").contains(&normalize_for_match("Mr. Brightside")));
+    }
+
+    #[test]
+    fn device_names_lose_only_a_real_extension() {
+        let title = |name: &str| parse_device_track_parts(name).2;
+        assert_eq!(title("A/B/02 Mr. Brightside.mp3"), "02 Mr. Brightside");
+        assert_eq!(title("A/B/Mr. Brightside"), "Mr. Brightside");
+        assert_eq!(title("A/B/Song.FLAC"), "Song");
     }
 
     #[test]
