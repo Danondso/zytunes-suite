@@ -9,6 +9,7 @@ pub mod acoustid;
 pub mod art_cache;
 pub mod cache;
 pub mod cd;
+pub mod dedupe;
 pub mod device;
 pub mod dirlib;
 pub mod dump;

@@ -150,6 +150,7 @@ fn run(args: &[String]) -> Result<(), String> {
             cmd_video_sync(&dir)
         }
         "scan" => cmd_scan(),
+        "dedupe" => cmd_dedupe(&args[2..]),
         "probe" => cmd_probe(&args[2..]),
         "help" | "--help" | "-h" => {
             println!("zytunes — sync music to a Zune or iPod Classic\n");
@@ -164,6 +165,8 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("  video-sync [dir]       Sync videos to the Zune");
             println!("  library [query]        Browse the music library");
             println!("  scan                   Pre-warm the dirlib cache without opening the TUI");
+            println!("  dedupe [--artist <a>] [--album <b>] [--explain]");
+            println!("                         Report songs an album holds twice (moves nothing)");
             println!("  help                   Show this help");
             println!("\nAlso: zytunes-serve — HTTP API for browse/search/stream (see docs/stream-api.md)");
             println!("\nSync types:");
@@ -443,6 +446,133 @@ fn cmd_scan() -> Result<(), String> {
         start.elapsed().as_secs_f64(),
     );
     Ok(())
+}
+
+/// Parse `dedupe`'s flags: which albums, and whether to explain.
+fn parse_dedupe_args(args: &[String]) -> Result<(zytunes::dedupe::Scope, bool), String> {
+    const USAGE: &str =
+        "Usage: zytunes dedupe [--artist <name>]... [--album <name>]... [--explain]";
+    let mut scope = zytunes::dedupe::Scope::default();
+    let mut explain = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let names = match arg.as_str() {
+            "--artist" => &mut scope.artists,
+            "--album" => &mut scope.albums,
+            "--explain" => {
+                explain = true;
+                continue;
+            }
+            _ => return Err(USAGE.into()),
+        };
+        // An empty name matches every album, which is not what was asked.
+        let name = args.next().filter(|n| !n.trim().is_empty()).ok_or(USAGE)?;
+        names.push(name.clone());
+    }
+    Ok((scope, explain))
+}
+
+/// Report the songs an album holds more than once, and which copy is worth
+/// keeping. Reads only: there is no option to act on the answer.
+fn cmd_dedupe(args: &[String]) -> Result<(), String> {
+    use std::io::{IsTerminal, Write};
+    let (scope, explain) = parse_dedupe_args(args)?;
+    let opts = zytunes::dirlib::ScanOptions {
+        // Stored fingerprints cannot be compared for likeness, so there is
+        // no use waiting for them.
+        fingerprint: false,
+        ..zytunes::dirlib::ScanOptions::default()
+    };
+    let lib = zytunes::load_library_with_options(load_config_field("music_dir").as_deref(), opts)?;
+    let show_progress = std::io::stderr().is_terminal();
+    let report = zytunes::dedupe::find_duplicates(
+        lib.all_tracks(),
+        &scope,
+        &|done, total| {
+            if show_progress {
+                eprint!("\rComparing audio: {done}/{total}");
+                let _ = std::io::stderr().flush();
+            }
+        },
+        &|| false,
+    )
+    .unwrap_or_default();
+    if show_progress {
+        eprintln!();
+    }
+
+    let root = Path::new(lib.music_folder().unwrap_or_default());
+    let shown = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+    let (mut certain, mut doubtful, mut bytes) = (0, 0, 0);
+    let mut heading = None;
+    for song in &report.songs {
+        let track = &song.keep.track;
+        let album = (track.grouping_artist(), track.album.as_str());
+        if heading != Some(album) {
+            println!("\n{} / {}", album.0, album.1);
+            heading = Some(album);
+        }
+        println!("  {}", track.name);
+        println!(
+            "    keep   {:<16} {}",
+            song.keep.quality(),
+            shown(&song.keep.path)
+        );
+        for extra in &song.extras {
+            let label = if extra.is_certain() {
+                certain += 1;
+                bytes += extra.copy.size_bytes();
+                "extra"
+            } else {
+                doubtful += 1;
+                "check"
+            };
+            println!(
+                "    {label}  {:<16} {}",
+                extra.copy.quality(),
+                shown(&extra.copy.path)
+            );
+            for doubt in &extra.doubts {
+                println!("           - {doubt}");
+            }
+            if !extra.kept_lacks.is_empty() {
+                println!(
+                    "           - the kept copy lacks: {}",
+                    extra.kept_lacks.join(", ")
+                );
+            }
+            if explain {
+                println!("           {}", explain_similarity(extra.similarity));
+            }
+        }
+    }
+    if explain && !report.unlike.is_empty() {
+        println!("\nLook alike by tags, different audio:");
+        for pair in &report.unlike {
+            println!("  {}\n  {}", shown(&pair.a), shown(&pair.b));
+            println!("           {}", explain_similarity(pair.similarity));
+        }
+    }
+    println!(
+        "\n{} tracks checked: {certain} extra copies ({:.1} MB), {doubtful} to check by ear, {} look-alikes with different audio. Nothing was moved.",
+        report.tracks,
+        bytes as f64 / 1_000_000.0,
+        report.unlike.len()
+    );
+    Ok(())
+}
+
+fn explain_similarity(similarity: Option<zytunes::fingerprint::Similarity>) -> String {
+    similarity.map_or_else(
+        || "nothing lines up".into(),
+        |s| {
+            format!(
+                "{:.0}% lines up, {:.2} of 32 bits off",
+                s.coverage * 100.0,
+                s.bit_error
+            )
+        },
+    )
 }
 
 /// List device contents at the given path.
@@ -1278,5 +1408,20 @@ mod tests {
         let (q, rest) = take_transcode_quality_flag(&args(&["artist", "Radiohead"])).unwrap();
         assert!(q.is_none());
         assert_eq!(rest, vec!["artist".to_string(), "Radiohead".to_string()]);
+    }
+
+    #[test]
+    fn dedupe_args_collect_names_and_refuse_anything_else() {
+        let parse = |args: &[&str]| {
+            parse_dedupe_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let (scope, explain) =
+            parse(&["--artist", "Wham!", "--explain", "--artist", "Toadies"]).unwrap();
+        assert_eq!(scope.artists, ["Wham!", "Toadies"]);
+        assert!(scope.albums.is_empty() && explain);
+        // A typo must not quietly widen the report to the whole library.
+        assert!(parse(&["Wham!"]).is_err());
+        assert!(parse(&["--album"]).is_err());
+        assert!(parse(&["--album", ""]).is_err());
     }
 }

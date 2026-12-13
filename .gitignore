@@ -2,6 +2,7 @@
 /aft/build
 /tools
 /.zytunes-cache
+/.dedupe-sandbox
 
 # Claude Code (keep slash commands tracked, ignore local config/memory)
 .claude/*
