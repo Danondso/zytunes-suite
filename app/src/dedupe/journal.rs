@@ -1,0 +1,258 @@
+//! The record of what was set aside, kept beside the files it is about.
+//!
+//! One JSON event per line, only ever appended, and flushed to disk before
+//! the move it announces. A run ends with [`Event::Done`], written once the
+//! track IDs are saved too; a journal that does not end so was cut off, and
+//! the store works out from the files which moves happened.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::cache::FileFingerprint;
+use crate::playlist::PlaylistEdit;
+
+const SCHEMA_VERSION: u32 = 1;
+
+/// The journal of the library at `root` in the duplicates folder `dir`.
+/// Each library has its own: two in one folder share `Duplicates`, and
+/// repairing one must not close the books on the other.
+pub(super) fn path_in(dir: &Path, root: &Path) -> PathBuf {
+    let hash = crate::dirlib::hash_path(root);
+    dir.join(format!(".zytunes-dedupe-{hash:016x}.jsonl"))
+}
+
+/// One copy set aside.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetAside {
+    /// Names this entry within the journal.
+    pub id: u64,
+    /// Entries set aside together share this (unix milliseconds).
+    pub run: u64,
+    /// Where it was.
+    pub from: PathBuf,
+    /// Where it is now (until it has landed, where it was headed).
+    pub at: PathBuf,
+    pub stamp: FileFingerprint,
+    pub track_id: u64,
+    pub artist: String,
+    pub album: String,
+    pub title: String,
+    /// The copy that stayed. The ID still finds it after a later move.
+    pub kept_id: u64,
+    pub kept: PathBuf,
+    /// The kept file took over a plain name this one gave up: old path and
+    /// new path.
+    pub kept_renamed: Option<(PathBuf, PathBuf)>,
+    /// Playlists in which the kept copy took its place.
+    pub playlists: Vec<PlaylistEdit>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(super) enum Event {
+    Opened {
+        schema: u32,
+    },
+    /// About to move `entry.from`.
+    Planned {
+        entry: Box<SetAside>,
+    },
+    Landed {
+        id: u64,
+        at: PathBuf,
+    },
+    NotMoved {
+        id: u64,
+    },
+    /// About to give the kept file the name `id` gave up.
+    KeptRenamed {
+        id: u64,
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// The kept file has its own name again.
+    KeptBack {
+        id: u64,
+    },
+    /// About to move `id` back.
+    Restoring {
+        id: u64,
+    },
+    Restored {
+        id: u64,
+        to: PathBuf,
+    },
+    /// A cover or cue sheet that followed the last audio out of a folder.
+    Sidecar {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    SidecarBack {
+        to: PathBuf,
+    },
+    /// Everything above is finished, track IDs included.
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    Planned,
+    Landed,
+    Restoring,
+}
+
+/// What the events add up to.
+#[derive(Debug, Default)]
+pub(super) struct State {
+    pub entries: BTreeMap<u64, (SetAside, Stage)>,
+    /// `(from, to)`, in the order they moved.
+    pub sidecars: Vec<(PathBuf, PathBuf)>,
+    /// `(from, to, track ID)` of the moves that took an entry, or its kept
+    /// file's new name, off the books since the last [`Event::Done`]. Until
+    /// then the track IDs may not be saved, and nothing else knows of them.
+    pub unsaved: Vec<(PathBuf, PathBuf, u64)>,
+    /// The last run was cut off.
+    pub interrupted: bool,
+    next_id: u64,
+}
+
+impl State {
+    fn apply(&mut self, event: Event) -> Result<(), String> {
+        self.interrupted = !matches!(event, Event::Done | Event::Opened { .. });
+        let unknown = |id: u64| format!("an event for entry {id}, which it does not have");
+        match event {
+            Event::Opened { schema } if schema != SCHEMA_VERSION => {
+                return Err(format!(
+                    "schema {schema}, where this build knows {SCHEMA_VERSION}"
+                ));
+            }
+            Event::Opened { .. } => {}
+            Event::Done => self.unsaved.clear(),
+            Event::Planned { entry } => {
+                self.next_id = self.next_id.max(entry.id + 1);
+                self.entries.insert(entry.id, (*entry, Stage::Planned));
+            }
+            Event::Landed { id, at } => {
+                let (entry, stage) = self.entries.get_mut(&id).ok_or_else(|| unknown(id))?;
+                entry.at = at;
+                *stage = Stage::Landed;
+            }
+            Event::KeptRenamed { id, from, to } => {
+                let (entry, _) = self.entries.get_mut(&id).ok_or_else(|| unknown(id))?;
+                entry.kept_renamed = Some((from, to));
+            }
+            Event::KeptBack { id } => {
+                let (entry, _) = self.entries.get_mut(&id).ok_or_else(|| unknown(id))?;
+                if let Some((numbered, plain)) = entry.kept_renamed.take() {
+                    self.unsaved.push((plain, numbered, entry.kept_id));
+                }
+            }
+            Event::Restoring { id } => {
+                let (_, stage) = self.entries.get_mut(&id).ok_or_else(|| unknown(id))?;
+                *stage = Stage::Restoring;
+            }
+            Event::NotMoved { id } => {
+                self.entries.remove(&id).ok_or_else(|| unknown(id))?;
+            }
+            Event::Restored { id, to } => {
+                let (entry, _) = self.entries.remove(&id).ok_or_else(|| unknown(id))?;
+                self.unsaved.push((entry.at, to, entry.track_id));
+            }
+            Event::Sidecar { from, to } => self.sidecars.push((from, to)),
+            Event::SidecarBack { to } => self.sidecars.retain(|(_, at)| *at != to),
+        }
+        Ok(())
+    }
+}
+
+/// A journal open for writing. The caller holds the registry lock.
+pub(super) struct Journal {
+    file: File,
+    pub state: State,
+}
+
+impl Journal {
+    /// The state of the journal at `path`, read without touching it. A
+    /// missing one is empty.
+    pub fn read(path: &Path) -> Result<State, String> {
+        Ok(load(path)?.0)
+    }
+
+    /// Open the journal at `path`, making it and its folder when missing. One that cannot
+    /// be understood is an error and is left as it is: it is the only
+    /// record of where the files came from.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let (state, good_bytes) = load(path)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut journal = Journal { file, state };
+        // A last line cut off mid-write announced nothing that was then
+        // done. Left in, the next line would be glued to it.
+        journal
+            .file
+            .set_len(good_bytes)
+            .map_err(|e| format!("repair {}: {e}", path.display()))?;
+        if good_bytes == 0 {
+            journal.append(Event::Opened {
+                schema: SCHEMA_VERSION,
+            })?;
+            crate::tag_ops::sync_dir(dir).map_err(|e| format!("flush {}: {e}", dir.display()))?;
+        }
+        Ok(journal)
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.state.next_id
+    }
+
+    /// Write `event` through to the disk, then count it.
+    pub fn append(&mut self, event: Event) -> Result<(), String> {
+        super::store::checkpoint();
+        let mut line =
+            serde_json::to_vec(&event).map_err(|e| format!("write the dedupe journal: {e}"))?;
+        line.push(b'\n');
+        self.file
+            .write_all(&line)
+            .and_then(|()| self.file.sync_data())
+            .map_err(|e| format!("write the dedupe journal: {e}"))?;
+        super::store::checkpoint();
+        self.state.apply(event)
+    }
+}
+
+/// The state of the journal at `path`, and how many of its bytes are whole
+/// lines.
+fn load(path: &Path) -> Result<(State, u64), String> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let whole = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let mut state = State::default();
+    for (n, line) in data[..whole].split(|b| *b == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        serde_json::from_slice(line)
+            .map_err(|e| e.to_string())
+            .and_then(|event| state.apply(event))
+            .map_err(|e| {
+                format!(
+                    "{} cannot be used (line {}: {e}); nothing was moved",
+                    path.display(),
+                    n + 1
+                )
+            })?;
+    }
+    Ok((state, whole as u64))
+}

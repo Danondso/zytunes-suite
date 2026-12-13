@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
+use crate::cache::FileFingerprint;
 use crate::fingerprint::{decode_fully, similarity, DecodedAudio, Similarity};
 use crate::library::Track;
 
@@ -61,6 +62,9 @@ impl Scope {
 pub struct SongFile {
     pub track: Track,
     pub path: PathBuf,
+    /// The file as it was before it was decoded. One that differs by the
+    /// time it is to be moved is not the file that was compared.
+    pub stamp: FileFingerprint,
     /// `None` when the file cannot be decoded here.
     pub audio: Option<DecodedAudio>,
     pub has_art: bool,
@@ -284,6 +288,8 @@ fn same_song_by_tags(a: &Track, b: &Track) -> bool {
 fn examine(track: &Track) -> Option<SongFile> {
     let path = PathBuf::from(track.location.as_deref()?);
     Some(SongFile {
+        // Read first: a change made while decoding must show.
+        stamp: FileFingerprint::from_path(&path)?,
         audio: decode_fully(&path),
         has_art: has_cover_art(&path),
         track: track.clone(),
@@ -420,7 +426,7 @@ impl SongFile {
     }
 
     pub fn size_bytes(&self) -> u64 {
-        std::fs::metadata(&self.path).map_or(0, |m| m.len())
+        self.stamp.size
     }
 
     /// Decodes to its end, at the length its own header says. A copy
@@ -499,27 +505,46 @@ impl SongFile {
             && f64::from(self.bitrate_kbps()) < f64::from(other.bitrate_kbps()) * MP3_HANDICAP
     }
 
+    /// The stem this file would have were it the only copy: without the
+    /// ` (2)` filing adds or the ` 1` iTunes does. `None` when it is not
+    /// named as a second copy.
+    fn plain_stem(&self) -> Option<String> {
+        let stem = self.path.file_stem()?.to_str()?;
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if let Some((rest, n)) = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+            if digits(n) {
+                return Some(rest.to_string());
+            }
+        }
+        // "Song 1" is only a copy's name when the title is not "Song 1".
+        let (rest, n) = stem.rsplit_once(' ')?;
+        let title = fold(&self.track.name);
+        let in_title = digits(&title) || title.ends_with(&format!(" {n}"));
+        (digits(n) && !rest.is_empty() && !in_title).then(|| rest.to_string())
+    }
+
+    /// [`Self::plain_stem`] as a path beside this one.
+    pub(super) fn plain_path(&self) -> Option<PathBuf> {
+        let mut name = std::ffi::OsString::from(self.plain_stem()?);
+        if let Some(ext) = self.path.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        Some(self.path.with_file_name(name))
+    }
+
     /// How the file is named, best first: `01 - Song` as filing names it,
-    /// another plain name, then a second copy's (`Song (2)` from filing,
-    /// `Song 1` from iTunes).
+    /// another plain name, then a second copy's.
     fn name_rank(&self) -> u8 {
         let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        let filing = stem
-            .strip_suffix(')')
-            .and_then(|s| s.rsplit_once(" ("))
-            .is_some_and(|(_, n)| digits(n));
-        // "Song 1" is only a copy's name when the title is not "Song 1".
-        let itunes = stem.rsplit_once(' ').is_some_and(|(rest, n)| {
-            digits(n) && !rest.is_empty() && !fold(&self.track.name).ends_with(&format!(" {n}"))
-        }) && !digits(&self.track.name);
-        let canonical = stem
-            .split_once(" - ")
-            .is_some_and(|(n, _)| digits(&n.replace('-', "")));
-        match (filing || itunes, canonical) {
-            (true, _) => 2,
-            (false, false) => 1,
-            (false, true) => 0,
+        let canonical = stem.split_once(" - ").is_some_and(|(n, _)| {
+            let n = n.replace('-', "");
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        });
+        match (self.plain_stem(), canonical) {
+            (Some(_), _) => 2,
+            (None, false) => 1,
+            (None, true) => 0,
         }
     }
 
@@ -930,6 +955,10 @@ mod tests {
             SongFile {
                 track: track(&path, title, 1),
                 path,
+                stamp: FileFingerprint {
+                    mtime_secs: 0,
+                    size: 0,
+                },
                 audio: None,
                 has_art: false,
             }

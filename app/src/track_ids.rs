@@ -119,6 +119,27 @@ impl TrackIds {
         }
     }
 
+    /// The file holding `id` is at `to` now, whatever the registry knew of
+    /// it: it was at `from`, or a scan dropped the entry while the file was
+    /// out of the library. An entry already at `to` is for a file that is
+    /// gone. `false`, changing nothing at `to`, when another path holds
+    /// `id`: it belongs to that file by now.
+    pub fn record_move(&mut self, from: &Path, to: &Path, id: u64) -> bool {
+        if self.get(from) == Some(id) {
+            self.by_path.remove(from.to_string_lossy().as_ref());
+            self.used.remove(&id);
+            self.dirty = true;
+        }
+        if self.used.contains(&id) {
+            return self.get(to) == Some(id);
+        }
+        if let Some(stale) = self.get(to) {
+            self.used.remove(&stale);
+        }
+        self.insert(to.to_string_lossy().into_owned(), id);
+        true
+    }
+
     /// Drop entries whose path `keep` rejects, freeing their IDs. Only for
     /// files a scan has proved gone: an entry is the only record of a
     /// moved track's ID.

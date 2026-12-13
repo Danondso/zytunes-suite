@@ -21,6 +21,10 @@
 //!     audio (cover art): those files follow the audio and are never lost
 //!     or overwritten either.
 //!
+//! Between applies, random files are set aside as duplicates and put back
+//! ([`crate::dedupe`]). They count as present while they are aside, come
+//! back with the ID they had, and all can come back in the end.
+//!
 //! A file's identity here is its inode: a rename keeps it, and the diffs
 //! only rename (a tag write swaps in a rewritten copy).
 
@@ -161,6 +165,10 @@ struct Reached {
     folders_adopted: usize,
     failed_on_a_locked_folder: usize,
     sidecars_carried: usize,
+    set_aside: usize,
+    kept_renamed: usize,
+    restored: usize,
+    restored_beside: usize,
 }
 
 fn library_view(lib: &DirectoryLibrary) -> BTreeMap<String, u64> {
@@ -172,6 +180,7 @@ fn library_view(lib: &DirectoryLibrary) -> BTreeMap<String, u64> {
 struct Model {
     root: PathBuf,
     inbox: PathBuf,
+    duplicates: PathBuf,
     /// Every file the test made: inode → its length.
     files: HashMap<u64, u64>,
     /// The track ID each file was given the first time the library saw it.
@@ -219,8 +228,10 @@ impl Model {
         let (mut in_root, mut dirs) = (Vec::new(), Vec::new());
         walk(&self.root, &mut in_root, &mut dirs);
         let in_inbox = files_under(&self.inbox);
+        let mut aside = files_under(&self.duplicates);
+        aside.retain(|p| !p.to_string_lossy().ends_with(".jsonl"));
 
-        for path in in_root.iter().chain(&in_inbox).chain(&dirs) {
+        for path in in_root.iter().chain(&in_inbox).chain(&aside).chain(&dirs) {
             let name = path.file_name().unwrap().to_string_lossy();
 
             assert!(
@@ -232,7 +243,7 @@ impl Model {
 
         // Nothing lost, duplicated, truncated, or made up.
         let mut seen: HashMap<u64, &PathBuf> = HashMap::new();
-        for path in in_root.iter().chain(&in_inbox) {
+        for path in in_root.iter().chain(&in_inbox).chain(&aside) {
             let meta = std::fs::metadata(path).unwrap();
             let Some(len) = self.files.get(&meta.ino()) else {
                 panic!("{at}: a file the test never made: {}", path.display());
@@ -299,6 +310,62 @@ impl Model {
     }
 }
 
+/// Set one to three random tracks aside for a random other one, as if the
+/// user had picked them: which files are copies is not the store's business.
+fn set_aside_some(
+    duplicates: &crate::dedupe::Store,
+    lib: &DirectoryLibrary,
+    rng: &mut Rng,
+    reached: &mut Reached,
+) -> crate::dedupe::Outcome {
+    let mut tracks: Vec<_> = lib.all_tracks().cloned().collect();
+    tracks.sort_by(|a, b| a.location.cmp(&b.location));
+    let mut take = |rng: &mut Rng| {
+        let i = rng.below(tracks.len());
+        crate::dedupe::song_file(tracks.swap_remove(i))
+    };
+    let keep = take(rng);
+    let extras = 1 + rng.below(3);
+    let extras = (0..extras.min(lib.track_count() - 1))
+        .map(|_| take(rng))
+        .collect();
+    let outcome = duplicates
+        .set_aside(
+            &[crate::dedupe::song(keep, extras)],
+            &mut Default::default(),
+            &mut |_, _| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    reached.set_aside += outcome.entries.len();
+    reached.kept_renamed += outcome
+        .entries
+        .iter()
+        .filter(|e| e.kept_renamed.is_some())
+        .count();
+    outcome
+}
+
+fn restore(
+    duplicates: &crate::dedupe::Store,
+    wanted: &[u64],
+    reached: &mut Reached,
+) -> crate::dedupe::Outcome {
+    let outcome = duplicates.restore(wanted, &mut Default::default()).unwrap();
+    assert_eq!(outcome.entries.len(), wanted.len(), "{outcome:#?}");
+    reached.restored += outcome.entries.len();
+    reached.restored_beside += outcome.entries.iter().filter(|e| e.at != e.from).count();
+    outcome
+}
+
+fn reread(
+    root: &str,
+    outcome: &crate::dedupe::Outcome,
+    log: &crate::cache::Logger,
+) -> DirectoryLibrary {
+    let (paths, vacated) = outcome.library_paths(Path::new(root));
+    DirectoryLibrary::reread_paths_after(root, &paths, &vacated, false, log).unwrap()
+}
+
 fn run(seed: u64, reached: &mut Reached) {
     let mut rng = Rng::new(seed);
     let base = std::env::temp_dir()
@@ -322,6 +389,7 @@ fn run(seed: u64, reached: &mut Reached) {
     let mut model = Model {
         root: root.clone(),
         inbox: inbox.clone(),
+        duplicates: base.join("Duplicates"),
         files: HashMap::new(),
         ids: HashMap::new(),
         faulted: false,
@@ -337,6 +405,7 @@ fn run(seed: u64, reached: &mut Reached) {
     }
     let lib = scan(&root_str);
     model.check(&lib, &format!("seed {seed} setup"));
+    let duplicates = crate::dedupe::Store::new(model.duplicates.clone(), &root_str, log.clone());
 
     for step in 0..8 {
         let at = format!("seed {seed} step {step}");
@@ -444,7 +513,27 @@ fn run(seed: u64, reached: &mut Reached) {
         )
         .unwrap();
         model.check(&lib, &detail);
+        if rng.one_in(2) {
+            let outcome = set_aside_some(&duplicates, &lib, &mut rng, reached);
+            let at = format!("{at} setting aside: {outcome:#?}");
+            model.check(&reread(&root_str, &outcome, &log), &at);
+        }
+        if rng.one_in(3) {
+            let mut wanted: Vec<u64> = duplicates.list().unwrap().iter().map(|e| e.id).collect();
+            wanted.retain(|_| rng.one_in(2));
+            let outcome = restore(&duplicates, &wanted, reached);
+            let at = format!("{at} restoring {wanted:?}: {outcome:#?}");
+            model.check(&reread(&root_str, &outcome, &log), &at);
+        }
     }
+    let all: Vec<u64> = duplicates.list().unwrap().iter().map(|e| e.id).collect();
+    let outcome = restore(&duplicates, &all, reached);
+    let at = format!("seed {seed} restoring all: {outcome:#?}");
+    model.check(&reread(&root_str, &outcome, &log), &at);
+    assert!(
+        !holds_audio(&model.duplicates),
+        "{at}: audio was left aside"
+    );
     crate::track_ids::forget(&root_str);
     crate::cache::forget_dirlib_cache(&root_str);
     let _ = std::fs::remove_dir_all(&base);
@@ -461,7 +550,9 @@ fn filing_keeps_every_file_and_its_identity_through_random_applies() {
             && reached.filed_from_inbox > 0
             && reached.landed_beside > 0
             && reached.folders_adopted > 0
-            && reached.sidecars_carried > 0,
+            && reached.sidecars_carried > 0
+            && reached.kept_renamed > 0
+            && reached.restored_beside > 0,
         "the generator no longer reaches every case: {reached:?}"
     );
     // Root ignores directory permissions, so nothing fails on a read-only

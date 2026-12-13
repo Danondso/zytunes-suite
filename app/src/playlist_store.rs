@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{default_logger, Logger};
+use crate::playlist::PlaylistEdit;
 use crate::playlist::{now_unix_ms, Playlist};
 
 /// Bumped whenever the on-disk shape changes such that older entries would
@@ -163,6 +164,36 @@ impl PlaylistStore {
             Some(p) => p.remove_track(track_id),
             None => false,
         }
+    }
+
+    /// What [`Self::fold_track`] would change, for
+    /// [`Self::unfold_track`].
+    pub fn plan_fold(&self, old: u64, new: u64) -> Vec<PlaylistEdit> {
+        self.playlists
+            .iter()
+            .filter_map(|p| p.plan_fold(old, new))
+            .collect()
+    }
+
+    /// Every playlist holding `old` holds `new` in its place. Returns
+    /// `true` if any did.
+    pub fn fold_track(&mut self, old: u64, new: u64) -> bool {
+        let mut changed = false;
+        for playlist in &mut self.playlists {
+            changed |= playlist.fold_track(old, new);
+        }
+        changed
+    }
+
+    /// Undo [`Self::fold_track`]. Several folds are undone last first.
+    pub fn unfold_track(&mut self, old: u64, new: u64, edits: &[PlaylistEdit]) -> bool {
+        let mut changed = false;
+        for edit in edits {
+            if let Some(playlist) = self.get_mut(edit.playlist) {
+                changed |= playlist.unfold_track(old, new, edit);
+            }
+        }
+        changed
     }
 
     /// Reorder a track within a playlist. Returns `true` on success.
