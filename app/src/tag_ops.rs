@@ -953,7 +953,7 @@ pub(crate) fn apply_release_diff(diff: &ReleaseTagDiff, library_root: &Path) -> 
         sweep_stale_staged(dir);
     }
 
-    let sidecar_errors = carry_sidecars(&rename_map, library_root);
+    let sidecar_errors = carry_sidecars(&rename_map, library_root, &mut |_, _| {}).errors;
 
     ApplyOutcome {
         results,
@@ -987,10 +987,17 @@ fn is_in_progress(path: &Path) -> bool {
         .is_some_and(|e| IN_PROGRESS.iter().any(|p| e.eq_ignore_ascii_case(p)))
 }
 
+/// The files beside the audio that could not follow it.
+#[derive(Debug, Default)]
+pub(crate) struct Carried {
+    /// One message per file that stayed.
+    pub errors: Vec<String>,
+}
+
 /// Move what is left in each folder the audio moved out of (cover art,
 /// cue sheets, scans, a subfolder of them) to where the audio went, so
 /// the folder can be removed instead of staying behind with no music in
-/// it. Returns one message per file that could not be moved.
+/// it.
 ///
 /// A folder is only cleared once no audio is left anywhere under it: a
 /// track that stayed (failed, not in the diff, a numbered copy) keeps its
@@ -1007,7 +1014,13 @@ fn is_in_progress(path: &Path) -> bool {
 /// (`artist.jpg` beside the artist's albums, not inside one; a cover
 /// above `CD1` into the album), or into the landing folder itself when
 /// the source lay deeper.
-fn carry_sidecars(rename_map: &HashMap<PathBuf, PathBuf>, library_root: &Path) -> Vec<String> {
+///
+/// `on_moved` is told of each file as soon as it has moved.
+pub(crate) fn carry_sidecars(
+    rename_map: &HashMap<PathBuf, PathBuf>,
+    library_root: &Path,
+    on_moved: &mut dyn FnMut(&Path, &Path),
+) -> Carried {
     use std::collections::BTreeMap;
     let inbox = crate::library_layout::default_inbox_dir(library_root);
     // Folder left → folders landed in, counted.
@@ -1024,7 +1037,7 @@ fn carry_sidecars(rename_map: &HashMap<PathBuf, PathBuf>, library_root: &Path) -
                 .or_default() += 1;
         }
     }
-    let mut errors = Vec::new();
+    let mut carried = Carried::default();
     // Deepest folder first: a parent sorts before its children, and a
     // parent handled first would haul `CD1/` along whole instead of
     // flattening it into the album the way `CD1` alone is.
@@ -1046,7 +1059,7 @@ fn carry_sidecars(rename_map: &HashMap<PathBuf, PathBuf>, library_root: &Path) -
                     Ok(false) => {}
                     Ok(true) => break,
                     Err(e) => {
-                        errors.push(e);
+                        carried.errors.push(e);
                         break;
                     }
                 }
@@ -1055,7 +1068,7 @@ fn carry_sidecars(rename_map: &HashMap<PathBuf, PathBuf>, library_root: &Path) -
                 } else {
                     same_depth(dir, to, library_root)
                 };
-                move_sidecars(dir, &target, &mut errors);
+                move_sidecars(dir, &target, &mut carried, on_moved);
                 prune_empty_parents(dir, library_root);
                 if dir.exists() {
                     break;
@@ -1068,7 +1081,7 @@ fn carry_sidecars(rename_map: &HashMap<PathBuf, PathBuf>, library_root: &Path) -
             dir = parent;
         }
     }
-    errors
+    carried
 }
 
 /// The ancestor of `to` (or `to` itself) as deep below `library_root` as
@@ -1124,15 +1137,20 @@ fn has_subfolder(dir: &Path) -> bool {
 /// Move every file under `from` to the same place under `to`. Symlinks
 /// are left (a relative one would dangle) and so is a file still being
 /// written ([`IN_PROGRESS`]), which keeps `from` in place.
-/// Whatever stays, and why, goes on `errors`.
-fn move_sidecars(from: &Path, to: &Path, errors: &mut Vec<String>) {
+/// Whatever stays, and why, goes on `carried.errors`.
+fn move_sidecars(
+    from: &Path,
+    to: &Path,
+    carried: &mut Carried,
+    on_moved: &mut dyn FnMut(&Path, &Path),
+) {
     if same_inode(from, to) {
         return;
     }
     let entries = match std::fs::read_dir(from) {
         Ok(entries) => entries,
         Err(e) => {
-            errors.push(format!("read {}: {e}", from.display()));
+            carried.errors.push(format!("read {}: {e}", from.display()));
             return;
         }
     };
@@ -1141,16 +1159,18 @@ fn move_sidecars(from: &Path, to: &Path, errors: &mut Vec<String>) {
             match entry.and_then(|e| Ok((e.path(), e.file_name(), e.file_type()?))) {
                 Ok(entry) => entry,
                 Err(e) => {
-                    errors.push(format!("read {}: {e}", from.display()));
+                    carried.errors.push(format!("read {}: {e}", from.display()));
                     continue;
                 }
             };
         if kind.is_symlink() {
-            errors.push(format!("{} is a symlink; left in place", path.display()));
+            carried
+                .errors
+                .push(format!("{} is a symlink; left in place", path.display()));
             continue;
         }
         if is_in_progress(&path) {
-            errors.push(format!(
+            carried.errors.push(format!(
                 "{} is still being written; left in place",
                 path.display()
             ));
@@ -1159,17 +1179,20 @@ fn move_sidecars(from: &Path, to: &Path, errors: &mut Vec<String>) {
         if kind.is_dir() {
             // Anything that stayed in the subfolder is already on
             // `errors`, and the subfolder stays with it.
-            let reported = errors.len();
-            move_sidecars(&path, &to.join(&name), errors);
-            if errors.len() == reported {
+            let reported = carried.errors.len();
+            move_sidecars(&path, &to.join(&name), carried, on_moved);
+            if carried.errors.len() == reported {
                 if let Err(e) = std::fs::remove_dir(&path) {
-                    errors.push(format!("remove {}: {e}", path.display()));
+                    carried
+                        .errors
+                        .push(format!("remove {}: {e}", path.display()));
                 }
             }
             continue;
         }
-        if let Err(e) = move_to_free_name(&path, &to.join(&name)) {
-            errors.push(e);
+        match move_to_free_name(&path, &to.join(&name)) {
+            Ok(landed) => on_moved(&path, &landed),
+            Err(e) => carried.errors.push(e),
         }
     }
 }
@@ -1395,7 +1418,7 @@ fn apply_field(tag: &mut Tag, field: &FieldDiff) {
     }
 }
 
-fn prune_empty_parents(start: &Path, library_root: &Path) {
+pub(crate) fn prune_empty_parents(start: &Path, library_root: &Path) {
     let inbox = crate::library_layout::default_inbox_dir(library_root);
     let mut dir = start.to_path_buf();
     for _ in 0..8 {
@@ -1441,7 +1464,7 @@ fn dest_is_held(src: &Path, dest: &Path) -> bool {
     dest != src && dest.exists() && !same_inode(src, dest)
 }
 
-fn same_inode(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_inode(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
         return false;
     };
@@ -1552,6 +1575,14 @@ fn refuse_relative_symlink(src: &Path, landing: &Path) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+/// `dest` with each folder below `root` spelled as it already is on disk
+/// (another case or Unicode form of a folder that is there), so a file is
+/// not put into a second folder that a case-folding volume would merge
+/// with the first under a name the library does not have.
+pub(crate) fn adopt_folder_spelling(dest: &Path, root: &Path) -> PathBuf {
+    FolderSpelling::default().adopt(dest, root)
 }
 
 /// The folder spellings already on disk, so a file is filed into the
@@ -1730,7 +1761,7 @@ fn sync_file(path: &Path) -> std::io::Result<()> {
 /// a power cut. A filesystem that cannot flush a folder on its own
 /// (some FUSE and network mounts answer `EINVAL`) has nothing more to
 /// give, and is not a failed move.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     match std::fs::File::open(dir)?.sync_all() {
         Err(e)
@@ -1851,7 +1882,7 @@ const STAGED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 
 /// Remove the staged copies ([`copy_no_replace`]) a crash left in `dir`.
 /// A move that died between the copy and the naming leaves
 /// `Song.flac.zytunes-part` behind; nothing else would ever look for it.
-fn sweep_stale_staged(dir: &Path) {
+pub(crate) fn sweep_stale_staged(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

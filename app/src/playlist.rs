@@ -131,6 +131,49 @@ impl Playlist {
         }
     }
 
+    /// What [`Self::fold_track`] would do, kept so it can be undone.
+    pub fn plan_fold(&self, old: u64, new: u64) -> Option<PlaylistEdit> {
+        let index = self.track_ids.iter().position(|id| *id == old)?;
+        Some(PlaylistEdit {
+            playlist: self.id,
+            index,
+            had_both: self.track_ids.contains(&new),
+        })
+    }
+
+    /// `new` takes `old`'s place. When both were listed, `old` just goes.
+    pub fn fold_track(&mut self, old: u64, new: u64) -> bool {
+        let Some(edit) = self.plan_fold(old, new) else {
+            return false;
+        };
+        if edit.had_both {
+            self.track_ids.remove(edit.index);
+        } else {
+            self.track_ids[edit.index] = new;
+        }
+        self.updated_at_ms = now_unix_ms();
+        true
+    }
+
+    /// Undo [`Self::fold_track`]. The list may have been edited since: a
+    /// replacement the user took out, or an `old` already back, is left as
+    /// it is.
+    pub fn unfold_track(&mut self, old: u64, new: u64, edit: &PlaylistEdit) -> bool {
+        if edit.playlist != self.id || self.track_ids.contains(&old) {
+            return false;
+        }
+        if edit.had_both {
+            let index = edit.index.min(self.track_ids.len());
+            self.track_ids.insert(index, old);
+        } else if let Some(index) = self.track_ids.iter().position(|id| *id == new) {
+            self.track_ids[index] = old;
+        } else {
+            return false;
+        }
+        self.updated_at_ms = now_unix_ms();
+        true
+    }
+
     /// Move a track from `from` to `to`. Out-of-bounds indices are no-ops.
     pub fn move_track(&mut self, from: usize, to: usize) -> bool {
         if from >= self.track_ids.len() || to >= self.track_ids.len() || from == to {
@@ -141,6 +184,15 @@ impl Playlist {
         self.updated_at_ms = now_unix_ms();
         true
     }
+}
+
+/// Where one track stood in a playlist before another took its place.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaylistEdit {
+    pub playlist: u64,
+    pub index: usize,
+    /// The replacement was listed already, so the track was only removed.
+    pub had_both: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -315,6 +367,31 @@ mod tests {
         assert_eq!(p.kind, PlaylistKind::Manual);
         assert!(!p.is_generated());
         assert!(p.previously_recommended.is_empty());
+    }
+
+    #[test]
+    fn folding_tracks_is_undone_in_reverse() {
+        // 1 and 2 are both folded into 9, which the list does not have: the
+        // first fold puts 9 in, the second finds it there.
+        for start in [vec![1, 5, 2], vec![9, 1, 2], vec![2, 1], vec![5]] {
+            let mut p = Playlist::new_manual("x");
+            p.track_ids = start.clone();
+            let edits: Vec<_> = [1, 2]
+                .map(|old| {
+                    let edit = p.plan_fold(old, 9);
+                    assert_eq!(p.fold_track(old, 9), edit.is_some());
+                    (old, edit)
+                })
+                .into();
+            assert!(!p.track_ids.contains(&1) && !p.track_ids.contains(&2));
+            assert!(p.track_ids.iter().filter(|id| **id == 9).count() <= 1);
+            for (old, edit) in edits.into_iter().rev() {
+                if let Some(edit) = edit {
+                    assert!(p.unfold_track(old, 9, &edit));
+                }
+            }
+            assert_eq!(p.track_ids, start);
+        }
     }
 
     #[test]
