@@ -2869,6 +2869,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  m           MusicBrainz tag manager (Albums / TrackList)",
         "  F           File + enrich (inbox / artist / album)",
         "  U           Duplicates: find second copies, set them aside, put them back",
+        "              ([ / ] or s there: previous / next artist that has some)",
         "",
         "  Sync",
         "  a           Add track to queue",

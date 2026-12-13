@@ -129,11 +129,13 @@ fn hint(screen: &DedupeScreen) -> String {
         DedupeTab::Found => {
             let (n, bytes) = screen.ticked_totals();
             format!(
-                " Space tick · ←/→ keep this copy · Enter set aside {n} ({}) · A whole library · Tab · Esc",
+                " Space tick · ←/→ keep this copy · Enter set aside {n} ({}) · [/] or s artist · A library · Tab · Esc",
                 format_bytes_compact(bytes)
             )
         }
-        DedupeTab::SetAside => " Space tick · r restore · u restore last run · Tab · Esc".into(),
+        DedupeTab::SetAside => {
+            " Space tick · r restore · u restore last run · [/] or s artist · Tab · Esc".into()
+        }
     }
 }
 
@@ -163,7 +165,7 @@ fn found_lines<'a>(app: &App, screen: &'a DedupeScreen, width: usize) -> (Vec<Li
             )
         }
         Found::Ready(songs) if songs.is_empty() => {
-            let text = " No song here has a second copy. A searches the whole library.";
+            let text = " No song here has a second copy. ] goes to the next artist that has one, A searches the whole library.";
             return (vec![Line::from(Span::styled(text, t.dim()))], 0);
         }
         Found::Ready(songs) => songs,
@@ -399,6 +401,8 @@ mod tests {
         app.dedupe = Some(crate::app::DedupeScreen {
             tab: crate::app::DedupeTab::Found,
             label: "Toadies".into(),
+            artist: Some("Toadies".into()),
+            stepping: None,
             found: crate::app::Found::Ready(vec![crate::app::FoundSong::for_test(song)]),
             found_cursor: 1,
             aside: crate::app::Aside::Loading,

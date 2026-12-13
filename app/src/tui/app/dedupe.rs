@@ -86,6 +86,12 @@ pub struct DedupeScreen {
     pub tab: DedupeTab,
     /// What was compared: `Artist`, `Artist / Album`, or the library.
     pub label: String,
+    /// The artist shown, when it is one artist (or one of its albums):
+    /// where `[` and `]` step from.
+    pub artist: Option<String>,
+    /// Stepping to the next artist (`true`) or the previous one: one whose
+    /// audio turns out to hold no copies is passed over too.
+    pub stepping: Option<bool>,
     pub found: Found,
     pub found_cursor: usize,
     pub aside: Aside,
@@ -182,9 +188,16 @@ impl App {
             }
         };
         let label = scope_label(&tracks);
+        let artist = tracks[0].grouping_artist();
+        let artist = tracks
+            .iter()
+            .all(|t| t.grouping_artist().eq_ignore_ascii_case(artist))
+            .then(|| artist.to_string());
         self.dedupe = Some(DedupeScreen {
             tab: DedupeTab::Found,
             label,
+            artist,
+            stepping: None,
             found: Found::Comparing { done: 0, total: 0 },
             found_cursor: 0,
             aside: Aside::Loading,
@@ -198,14 +211,16 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             gen: 0,
         });
-        self.start_comparing(tracks, cmd_tx);
+        self.start_comparing(tracks, Some(cmd_tx));
         let _ = cmd_tx.send(BgCommand::DedupeList {
             music_dir: music_root.to_string_lossy().into_owned(),
             dir,
         });
     }
 
-    fn start_comparing(&mut self, tracks: Vec<Track>, cmd_tx: &mpsc::Sender<BgCommand>) {
+    /// `cmd_tx` is `None` from an event handler: the command then waits in
+    /// `pending_bg_commands`.
+    fn start_comparing(&mut self, tracks: Vec<Track>, cmd_tx: Option<&mpsc::Sender<BgCommand>>) {
         let Some(screen) = self.dedupe.as_mut() else {
             return;
         };
@@ -214,12 +229,85 @@ impl App {
         screen.gen += 1;
         screen.found = Found::Comparing { done: 0, total: 0 };
         screen.found_cursor = 0;
-        let _ = cmd_tx.send(BgCommand::FindDuplicates {
+        let cmd = BgCommand::FindDuplicates {
             gen: screen.gen,
             tracks,
             threads: comparing_threads(),
             cancel: screen.cancel.clone(),
+        };
+        self.dispatch_bg(cmd, cmd_tx);
+    }
+
+    /// `]` / `s` and `[`: show the next (or previous) artist whose tags
+    /// suggest a second copy. One whose audio then shows none is passed
+    /// over as well ([`Self::on_duplicates_found`]).
+    fn step_artist(&mut self, forward: bool, cmd_tx: Option<&mpsc::Sender<BgCommand>>) {
+        let (Some(lib), Some(screen)) = (self.library.as_ref(), self.dedupe.as_ref()) else {
+            return;
+        };
+        let Some(current) = screen.artist.clone() else {
+            let note = "Open the screen on an artist or album to step through artists";
+            self.dedupe.as_mut().expect("checked").note = Some((note.into(), true));
+            return;
+        };
+        // One pass over the library: `artist_tracks` per artist walks all
+        // of it each time.
+        let mut by_artist: HashMap<String, Vec<&Track>> = HashMap::new();
+        for track in lib.all_tracks() {
+            let key = track.grouping_artist().to_ascii_lowercase();
+            by_artist.entry(key).or_default().push(track);
+        }
+        let artists = lib.artists();
+        let here = artists
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(&current))
+            .map_or(if forward { -1 } else { artists.len() as isize }, |i| {
+                i as isize
+            });
+        let order: Box<dyn Iterator<Item = isize>> = if forward {
+            Box::new(here + 1..artists.len() as isize)
+        } else {
+            Box::new((0..here).rev())
+        };
+        let next = order.map(|i| artists[i as usize]).find_map(|name| {
+            let tracks = by_artist.get(&name.to_ascii_lowercase())?;
+            zytunes::dedupe::may_hold_copies(tracks.iter().copied()).then(|| {
+                (
+                    name.to_string(),
+                    tracks.iter().map(|t| (*t).clone()).collect(),
+                )
+            })
         });
+        let screen = self.dedupe.as_mut().expect("checked");
+        let Some((name, tracks)) = next else {
+            screen.stepping = None;
+            let side = if forward { "after" } else { "before" };
+            screen.note = Some((
+                format!("No artist {side} {current} has a second copy"),
+                false,
+            ));
+            return;
+        };
+        let tracks: Vec<Track> = tracks;
+        screen.label = name.clone();
+        screen.artist = Some(name.clone());
+        screen.stepping = Some(forward);
+        screen.tab = DedupeTab::Found;
+        screen.note = None;
+        self.start_comparing(tracks, cmd_tx);
+        self.select_sidebar_artist(&name);
+    }
+
+    /// Move the sidebar to `artist`, so closing the screen leaves the user
+    /// there. Left alone when a search hides it.
+    fn select_sidebar_artist(&mut self, artist: &str) {
+        let found = self.sidebar_items.iter().position(
+            |e| matches!(e, super::SidebarEntry::Artist(a) if a.eq_ignore_ascii_case(artist)),
+        );
+        if let Some(i) = found {
+            self.sidebar_selected = i;
+            self.select_sidebar_item();
+        }
     }
 
     pub(super) fn on_dedupe_progress(&mut self, gen: u64, done: usize, total: usize) {
@@ -249,6 +337,11 @@ impl App {
             }
         };
         if let Some(report) = report {
+            if let (true, Some(forward)) = (report.songs.is_empty(), screen.stepping) {
+                self.step_artist(forward, None);
+                return;
+            }
+            screen.stepping = None;
             for pair in &report.unlike {
                 self.sync.log.push(format!(
                     "duplicates: same tags, different audio: {} / {}",
@@ -316,10 +409,14 @@ impl App {
                 if let Some(lib) = self.library.as_ref() {
                     let tracks = lib.all_tracks().cloned().collect();
                     screen.label = "the whole library".into();
+                    screen.artist = None;
+                    screen.stepping = None;
                     screen.tab = DedupeTab::Found;
-                    self.start_comparing(tracks, cmd_tx);
+                    self.start_comparing(tracks, Some(cmd_tx));
                 }
             }
+            KeyCode::Char(']') | KeyCode::Char('s') => self.step_artist(true, Some(cmd_tx)),
+            KeyCode::Char('[') => self.step_artist(false, Some(cmd_tx)),
             _ => match screen.tab {
                 DedupeTab::Found => self.handle_dedupe_found_key(key),
                 DedupeTab::SetAside => self.handle_dedupe_aside_key(key),
@@ -768,6 +865,8 @@ mod tests {
         app.dedupe = Some(DedupeScreen {
             tab: DedupeTab::Found,
             label: "A / B".into(),
+            artist: Some("A".into()),
+            stepping: None,
             found: Found::Ready(songs.into_iter().map(FoundSong::new).collect()),
             found_cursor: 0,
             aside: Aside::Ready(vec![]),
@@ -1030,6 +1129,124 @@ mod tests {
         );
         press(&mut app, &tx, &[KeyCode::Char('r'), KeyCode::Enter]);
         assert_eq!(restored(&rx), [1, 0]);
+    }
+
+    struct Library(Vec<Track>);
+
+    impl zytunes::library::MusicLibrary for Library {
+        fn artists(&self) -> Vec<&str> {
+            zytunes::library::collapse_ascii_case(self.0.iter().map(|t| t.grouping_artist()))
+        }
+        fn albums(&self) -> Vec<(&str, &str)> {
+            vec![]
+        }
+        fn artist_tracks<'a>(&'a self, artist: &str) -> Box<dyn Iterator<Item = &'a Track> + 'a> {
+            let artist = artist.to_string();
+            Box::new(
+                self.0
+                    .iter()
+                    .filter(move |t| t.artist.eq_ignore_ascii_case(&artist)),
+            )
+        }
+        fn album_tracks<'a>(&'a self, _: &str) -> Box<dyn Iterator<Item = &'a Track> + 'a> {
+            Box::new(std::iter::empty())
+        }
+        fn album_tracks_by_artist<'a>(
+            &'a self,
+            _: &str,
+            _: &str,
+        ) -> Box<dyn Iterator<Item = &'a Track> + 'a> {
+            Box::new(std::iter::empty())
+        }
+        fn tracks_by_name<'a>(&'a self, _: &str) -> Box<dyn Iterator<Item = &'a Track> + 'a> {
+            Box::new(std::iter::empty())
+        }
+        fn track_count(&self) -> usize {
+            self.0.len()
+        }
+        fn all_tracks(&self) -> Box<dyn Iterator<Item = &Track> + '_> {
+            Box::new(self.0.iter())
+        }
+        fn music_folder(&self) -> Option<&str> {
+            Some("/m")
+        }
+    }
+
+    /// Artists A to E; B, D and E hold one song twice by their tags.
+    fn app_with_artists() -> App {
+        let mut app = app_with_found();
+        let mut tracks = Vec::new();
+        for (n, artist) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+            let twice = matches!(artist, "B" | "D" | "E");
+            for (title, i) in [("One", 1), (if twice { "One" } else { "Two" }, 2)] {
+                let mut t = file(&format!("/m/{artist}/{n}{title}{i}"), 0).track;
+                t.artist = artist.into();
+                t.name = title.into();
+                tracks.push(t);
+            }
+        }
+        app.library = Some(Box::new(Library(tracks)));
+        app.refresh_sidebar();
+        app
+    }
+
+    /// The artist the last comparison was asked for.
+    fn compared(app: &mut App, rx: &mpsc::Receiver<BgCommand>) -> String {
+        let cmd = rx.try_recv().ok().or_else(|| app.pending_bg_commands.pop());
+        match cmd {
+            Some(BgCommand::FindDuplicates { tracks, .. }) => tracks[0].artist.clone(),
+            _ => panic!("nothing was compared"),
+        }
+    }
+
+    fn found_nothing(app: &mut App) {
+        let gen = app.dedupe.as_ref().unwrap().gen;
+        app.on_duplicates_found(gen, Ok(Some(Report::default())));
+    }
+
+    #[test]
+    fn stepping_passes_over_artists_without_copies() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_artists();
+        press(&mut app, &tx, &[KeyCode::Char(']')]);
+        assert_eq!(compared(&mut app, &rx), "B", "A had nothing by its tags");
+        assert_eq!(app.dedupe.as_ref().unwrap().label, "B");
+        let sidebar = &app.sidebar_items[app.sidebar_selected];
+        assert!(matches!(sidebar, crate::app::SidebarEntry::Artist(a) if a == "B"));
+        // B's audio shows no copy: on to D, past C, without a key.
+        found_nothing(&mut app);
+        assert_eq!(compared(&mut app, &rx), "D");
+        // D has some: stepping stops there, and `s` skips on to E.
+        let gen = app.dedupe.as_ref().unwrap().gen;
+        let mut report = Report::default();
+        report.songs.push(Song {
+            keep: file("/m/D/1.flac", 1),
+            extras: vec![extra(file("/m/D/1.mp3", 2), vec![])],
+        });
+        app.on_duplicates_found(gen, Ok(Some(report)));
+        assert_eq!(app.dedupe.as_ref().unwrap().stepping, None);
+        press(&mut app, &tx, &[KeyCode::Char('s')]);
+        assert_eq!(compared(&mut app, &rx), "E");
+        found_nothing(&mut app);
+        assert!(app.pending_bg_commands.is_empty() && rx.try_recv().is_err());
+        let screen = app.dedupe.as_ref().unwrap();
+        assert_eq!(
+            screen.note.as_ref().unwrap().0,
+            "No artist after E has a second copy"
+        );
+        // Back from E: D is the previous artist with copies by its tags.
+        press(&mut app, &tx, &[KeyCode::Char('[')]);
+        assert_eq!(compared(&mut app, &rx), "D");
+    }
+
+    #[test]
+    fn stepping_needs_an_artist_to_start_from() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_artists();
+        app.dedupe.as_mut().unwrap().artist = None;
+        press(&mut app, &tx, &[KeyCode::Char(']')]);
+        assert!(rx.try_recv().is_err());
+        assert!(app.dedupe.as_ref().unwrap().note.as_ref().unwrap().1);
     }
 
     #[test]

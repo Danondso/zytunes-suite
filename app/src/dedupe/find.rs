@@ -271,6 +271,22 @@ fn candidate_sets(mut album: Vec<&Track>) -> Vec<Vec<&Track>> {
     sets
 }
 
+/// Whether the tags of `tracks` suggest any album holds a song twice. Only
+/// looks at tags, so it is quick enough to run over a library to find the
+/// artists worth comparing.
+pub fn may_hold_copies<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> bool {
+    let mut albums: BTreeMap<String, Vec<&Track>> = BTreeMap::new();
+    for track in tracks.into_iter().filter(|t| t.location.is_some()) {
+        albums.entry(fold(&track.album)).or_default().push(track);
+    }
+    albums.values().any(|album| {
+        album
+            .iter()
+            .enumerate()
+            .any(|(i, a)| album[i + 1..].iter().any(|b| may_be_copies(a, b)))
+    })
+}
+
 /// Whether `location` is a file not met before. A hard link or symlink to
 /// one that was is the same file under another name: setting it aside
 /// would free nothing.
@@ -931,6 +947,23 @@ mod tests {
         let (keep, extra) = only_pair(&report);
         assert_eq!(keep.path, plain);
         assert_eq!(extra.kept_lacks, ["year"]);
+    }
+
+    #[test]
+    fn may_hold_copies_looks_within_each_album() {
+        let t = |album: &str, title: &str, n: u32| Track {
+            album: album.into(),
+            location: Some(format!("/m/{album}/{n}")),
+            ..track(Path::new("/m"), title, n)
+        };
+        assert!(!may_hold_copies(&[t("A", "One", 1), t("A", "Two", 2)]));
+        assert!(!may_hold_copies(&[t("A", "One", 1), t("B", "One", 1)]));
+        assert!(may_hold_copies(&[
+            t("A", "One", 1),
+            t("B", "x", 3),
+            t("a", "one", 4)
+        ]));
+        assert!(may_hold_copies(&[t("A", "One", 1), t("A", "One (2)", 1)]));
     }
 
     #[test]
