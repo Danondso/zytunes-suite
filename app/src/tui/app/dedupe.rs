@@ -15,7 +15,10 @@ use crossterm::event::{KeyCode, KeyEvent};
 use zytunes::dedupe::{Report, SetAside, Song};
 use zytunes::library::Track;
 
-use super::{App, BrowseMode, StemStatus, SyncStatus};
+use super::{
+    App, BrowseMode, NowPlaying, PlayOrigin, PlaybackState, StemStatus, SyncStatus, TrackInfo,
+};
+use crate::audio::AudioCommand;
 use crate::background::{BgCommand, DedupeDone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +98,9 @@ pub struct DedupeScreen {
     /// The stepping began on its own after a set-aside: reaching the last
     /// artist then says nothing.
     pub quiet_end: bool,
+    /// The copy `p` is playing, to compare by ear. Such a play counts for
+    /// nothing in the play stats.
+    pub previewing: Option<PathBuf>,
     pub found: Found,
     pub found_cursor: usize,
     pub aside: Aside,
@@ -202,6 +208,7 @@ impl App {
             artist,
             stepping: None,
             quiet_end: false,
+            previewing: None,
             found: Found::Comparing { done: 0, total: 0 },
             found_cursor: 0,
             aside: Aside::Loading,
@@ -431,6 +438,15 @@ impl App {
             }
             KeyCode::Char(']') | KeyCode::Char('s') => self.step_artist(true, false, Some(cmd_tx)),
             KeyCode::Char('[') => self.step_artist(false, false, Some(cmd_tx)),
+            KeyCode::Char('p') => self.preview_highlighted(),
+            KeyCode::Char('<') | KeyCode::Char(',') if self.now_playing.is_some() => {
+                self.pending_audio_commands
+                    .push(AudioCommand::Scrub { delta_ms: -5000 });
+            }
+            KeyCode::Char('>') | KeyCode::Char('.') if self.now_playing.is_some() => {
+                self.pending_audio_commands
+                    .push(AudioCommand::Scrub { delta_ms: 5000 });
+            }
             _ => match screen.tab {
                 DedupeTab::Found => self.handle_dedupe_found_key(key),
                 DedupeTab::SetAside => self.handle_dedupe_aside_key(key),
@@ -553,6 +569,125 @@ impl App {
         }
     }
 
+    /// The file under the cursor, with its track: a copy on the Found tab,
+    /// the file in the duplicates folder on the Set aside tab.
+    fn highlighted_file(&self) -> Option<(PathBuf, Track, String)> {
+        let screen = self.dedupe.as_ref()?;
+        match screen.tab {
+            DedupeTab::Found => {
+                let Found::Ready(songs) = &screen.found else {
+                    return None;
+                };
+                let file = match screen.found_rows().get(screen.found_cursor)? {
+                    FoundRow::Keep(s) => &songs[*s].song.keep,
+                    FoundRow::Extra(s, e) => &songs[*s].song.extras[*e].copy,
+                };
+                Some((file.path.clone(), file.track.clone(), file.quality()))
+            }
+            DedupeTab::SetAside => {
+                let entry = screen.aside_rows().into_iter().nth(screen.aside_cursor)?;
+                let track = Track {
+                    name: entry.title.clone(),
+                    artist: entry.artist.clone(),
+                    album: entry.album.clone(),
+                    ..Default::default()
+                };
+                Some((entry.at.clone(), track, "set aside".into()))
+            }
+        }
+    }
+
+    /// `p`: play the highlighted copy, or pause and resume it. Moving from
+    /// one copy to another keeps the position, so close matches can be
+    /// heard at the same spot.
+    fn preview_highlighted(&mut self) {
+        let Some((path, track, quality)) = self.highlighted_file() else {
+            return;
+        };
+        let location = path.to_string_lossy().into_owned();
+        let playing = self.playing_track_path();
+        if playing.as_deref() == Some(location.as_str()) {
+            if let Some(np) = self.now_playing.as_mut() {
+                let (cmd, state) = match np.state {
+                    PlaybackState::Playing => (AudioCommand::Pause, PlaybackState::Paused),
+                    PlaybackState::Paused => (AudioCommand::Resume, PlaybackState::Playing),
+                };
+                np.state = state;
+                np.paused_frame = None;
+                self.pending_audio_commands.push(cmd);
+            }
+            return;
+        }
+        let previewing = self.dedupe.as_ref().and_then(|s| s.previewing.clone());
+        // From one copy to another: cut over at the same spot without a
+        // gap, paused or not, so the two can be told apart by ear.
+        let switching = match &self.now_playing {
+            Some(np) if previewing.is_some() && playing.map(PathBuf::from) == previewing => {
+                Some((np.elapsed_ms, np.state))
+            }
+            _ => None,
+        };
+        let (from_ms, state) = switching.unwrap_or((0, PlaybackState::Playing));
+        if switching.is_some() {
+            self.pending_audio_commands.push(AudioCommand::SwapSource {
+                target: crate::audio::SwapTarget::File {
+                    path: location.clone(),
+                },
+            });
+        } else {
+            self.record_now_playing_skip();
+            self.reset_stems_for_track_change();
+            self.pending_audio_commands.push(AudioCommand::Play {
+                path: location.clone(),
+            });
+        }
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let info = TrackInfo::new(
+            track.name.clone(),
+            track.artist.clone(),
+            track.album.clone(),
+            track.total_time_ms,
+            track.kind.clone(),
+            Some(location),
+            track.track_number,
+            track.disc_number,
+            None,
+            false,
+        );
+        self.now_playing = Some(NowPlaying {
+            track_name: track.name,
+            artist: track.artist,
+            album: track.album,
+            duration_ms: track.total_time_ms.unwrap_or(0),
+            elapsed_ms: from_ms,
+            state,
+            track_index: 0,
+            playlist: Arc::from(vec![info]),
+            paused_frame: None,
+            // Comparing copies is not listening to the song.
+            track_id: None,
+            counted: true,
+            year: track.year,
+            metadata_marquee: format!("Comparing: {quality} | {file_name}"),
+            origin: PlayOrigin::Files,
+        });
+        if let Some(screen) = self.dedupe.as_mut() {
+            screen.previewing = Some(path);
+        }
+    }
+
+    /// Stop a `p` play before files move: the copy being heard may be one
+    /// of them, and it would otherwise be left where it is.
+    fn stop_preview(&mut self) {
+        let Some(previewing) = self.dedupe.as_mut().and_then(|s| s.previewing.take()) else {
+            return;
+        };
+        if self.playing_track_path().map(PathBuf::from) == Some(previewing) {
+            self.pending_audio_commands.push(AudioCommand::Stop);
+            self.now_playing = None;
+        }
+    }
+
     /// Why no file may move right now, or `None`. A transfer to the device
     /// is reading the library.
     fn move_blocked(&self) -> Option<String> {
@@ -577,6 +712,7 @@ impl App {
     }
 
     fn dispatch_set_aside(&mut self, cmd_tx: &mpsc::Sender<BgCommand>) {
+        self.stop_preview();
         let in_use = self.files_in_use();
         let fingerprint = self.scan_fingerprint;
         let playlists = self.playlists.clone();
@@ -637,6 +773,7 @@ impl App {
     }
 
     fn dispatch_restore(&mut self, ids: Vec<u64>, cmd_tx: &mpsc::Sender<BgCommand>) {
+        self.stop_preview();
         let fingerprint = self.scan_fingerprint;
         let playlists = self.playlists.clone();
         let Some(screen) = self.dedupe.as_mut() else {
@@ -894,6 +1031,7 @@ mod tests {
             artist: Some("A".into()),
             stepping: None,
             quiet_end: false,
+            previewing: None,
             found: Found::Ready(songs.into_iter().map(FoundSong::new).collect()),
             found_cursor: 0,
             aside: Aside::Ready(vec![]),
@@ -1323,6 +1461,94 @@ mod tests {
             // A cancel is the user's own doing: no alert.
             assert_eq!(app.toast_message.is_some(), !stopped);
         }
+    }
+
+    /// Pretend the audio thread reported `ms` played.
+    fn played_to(app: &mut App, ms: u64) {
+        app.now_playing.as_mut().unwrap().elapsed_ms = ms;
+    }
+
+    fn audio(app: &mut App) -> Vec<String> {
+        app.pending_audio_commands
+            .drain(..)
+            .map(|c| match c {
+                AudioCommand::Play { path } => format!("play {path}"),
+                AudioCommand::Scrub { delta_ms } => format!("scrub {delta_ms}"),
+                AudioCommand::Pause => "pause".into(),
+                AudioCommand::Resume => "resume".into(),
+                AudioCommand::Stop => "stop".into(),
+                AudioCommand::SwapSource {
+                    target: crate::audio::SwapTarget::File { path },
+                } => format!("swap {path}"),
+                _ => "other".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn p_plays_each_copy_from_where_the_last_one_was() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        press(&mut app, &tx, &[KeyCode::Down, KeyCode::Char('p')]);
+        assert_eq!(audio(&mut app), ["play /m/A/B/1.mp3"]);
+        let np = app.now_playing.as_ref().unwrap();
+        assert_eq!(np.track_id, None, "comparing does not count as a play");
+        played_to(&mut app, 61_000);
+        press(&mut app, &tx, &[KeyCode::Up, KeyCode::Char('p')]);
+        assert_eq!(audio(&mut app), ["swap /m/A/B/1.flac"]);
+        assert_eq!(app.now_playing.as_ref().unwrap().elapsed_ms, 61_000);
+        press(&mut app, &tx, &[KeyCode::Char('p'), KeyCode::Char('>')]);
+        assert_eq!(audio(&mut app), ["pause", "scrub 5000"]);
+        // Paused stays paused across a switch.
+        press(&mut app, &tx, &[KeyCode::Down, KeyCode::Char('p')]);
+        assert_eq!(audio(&mut app), ["swap /m/A/B/1.mp3"]);
+        assert_eq!(
+            app.now_playing.as_ref().unwrap().state,
+            PlaybackState::Paused
+        );
+        press(&mut app, &tx, &[KeyCode::Char('p')]);
+        assert_eq!(audio(&mut app), ["resume"]);
+
+        // Setting aside stops it, so the copy being heard can move too.
+        press(&mut app, &tx, &[KeyCode::Enter, KeyCode::Enter]);
+        assert_eq!(audio(&mut app), ["stop"]);
+        assert!(app.now_playing.is_none());
+        assert_eq!(sent_songs(&rx)[0].1, [PathBuf::from("/m/A/B/1.mp3")]);
+    }
+
+    #[test]
+    fn a_copy_that_will_not_play_stops_the_comparing() {
+        let (tx, _rx) = mpsc::channel();
+        let (audio_tx, audio_rx) = mpsc::channel();
+        let mut app = app_with_found();
+        press(
+            &mut app,
+            &tx,
+            &[KeyCode::Char('p'), KeyCode::Down, KeyCode::Char('p')],
+        );
+        let error = "no decoder".to_string();
+        app.handle_audio_event(
+            crate::audio::AudioEvent::SwapFailed {
+                error,
+                to_stems: false,
+            },
+            &audio_tx,
+        );
+        assert!(matches!(audio_rx.try_recv(), Ok(AudioCommand::Stop)));
+        assert!(app.now_playing.is_none());
+        let toast = &app.toast_message.as_ref().unwrap().0;
+        assert_eq!(toast, "Cannot play /m/A/B/1.mp3: no decoder");
+    }
+
+    #[test]
+    fn p_starts_a_copy_from_the_top_over_other_music() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app_with_found();
+        press(&mut app, &tx, &[KeyCode::Char('p')]);
+        played_to(&mut app, 30_000);
+        app.dedupe.as_mut().unwrap().previewing = None;
+        press(&mut app, &tx, &[KeyCode::Down, KeyCode::Char('p')]);
+        assert_eq!(audio(&mut app).last().unwrap(), "play /m/A/B/1.mp3");
     }
 
     #[test]

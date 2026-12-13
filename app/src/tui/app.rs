@@ -4987,6 +4987,15 @@ impl App {
                 if to_stems {
                     self.stems.reset();
                 }
+                // A Duplicates-screen switch between copies: the old copy
+                // plays on while the app names the new one, so stop.
+                let previewing = self.dedupe.as_mut().and_then(|d| d.previewing.take());
+                if let (false, Some(path)) = (to_stems, previewing) {
+                    let _ = audio_tx.send(AudioCommand::Stop);
+                    self.now_playing = None;
+                    self.set_toast(format!("Cannot play {}: {error}", path.display()), true);
+                    return;
+                }
                 self.set_toast(format!("Stem swap failed: {}", error), true);
             }
             AudioEvent::SeekFailed(msg) => {

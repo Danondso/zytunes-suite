@@ -129,12 +129,13 @@ fn hint(screen: &DedupeScreen) -> String {
         DedupeTab::Found => {
             let (n, bytes) = screen.ticked_totals();
             format!(
-                " Space tick · ←/→ keep this copy · Enter set aside {n} ({}) · [/] or s artist · A library · Tab · Esc",
+                " Space tick · ←/→ keep · p play · Enter set aside {n} ({}) · [/] or s artist · A library · Tab · Esc",
                 format_bytes_compact(bytes)
             )
         }
         DedupeTab::SetAside => {
-            " Space tick · r restore · u restore last run · [/] or s artist · Tab · Esc".into()
+            " Space tick · p play · r restore · u restore last run · [/] or s artist · Tab · Esc"
+                .into()
         }
     }
 }
@@ -172,6 +173,15 @@ fn found_lines<'a>(app: &App, screen: &'a DedupeScreen, width: usize) -> (Vec<Li
     };
     let cursor = screen.found_rows().get(screen.found_cursor).copied();
     let root = &screen.music_root;
+    let playing = playing_path(app);
+    let shown = |path: &Path, root: &Path| {
+        let name = shown(path, root);
+        if playing.as_deref() == Some(path) {
+            format!("▶ {name}")
+        } else {
+            name
+        }
+    };
     let mut lines = Vec::new();
     let mut cursor_line = 0;
     let row = |mark: &str, label: &str, quality: String, path: String, on: bool, style: Style| {
@@ -233,6 +243,16 @@ fn found_lines<'a>(app: &App, screen: &'a DedupeScreen, width: usize) -> (Vec<Li
         }
     }
     (lines, cursor_line)
+}
+
+/// The file playing now, to mark its row.
+fn playing_path(app: &App) -> Option<std::path::PathBuf> {
+    let np = app.now_playing.as_ref()?;
+    np.playlist
+        .get(np.track_index)?
+        .location
+        .as_ref()
+        .map(Into::into)
 }
 
 fn aside_lines<'a>(app: &App, screen: &'a DedupeScreen, width: usize) -> (Vec<Line<'a>>, usize) {
@@ -404,6 +424,7 @@ mod tests {
             artist: Some("Toadies".into()),
             stepping: None,
             quiet_end: false,
+            previewing: None,
             found: crate::app::Found::Ready(vec![crate::app::FoundSong::for_test(song)]),
             found_cursor: 1,
             aside: crate::app::Aside::Loading,
