@@ -19,7 +19,7 @@ use super::{
     App, BrowseMode, NowPlaying, PlayOrigin, PlaybackState, StemStatus, SyncStatus, TrackInfo,
 };
 use crate::audio::AudioCommand;
-use crate::background::{BgCommand, DedupeDone};
+use crate::background::{BgCommand, DedupeDone, DedupeRun};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DedupeTab {
@@ -74,12 +74,13 @@ pub enum Aside {
 pub enum DedupeConfirm {
     SetAside { count: usize, bytes: u64 },
     Restore { ids: Vec<u64> },
+    Delete { ids: Vec<u64>, bytes: u64 },
 }
 
 /// A move running on the worker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Moving {
-    pub restoring: bool,
+    pub kind: DedupeRun,
     pub done: usize,
     pub total: usize,
 }
@@ -463,6 +464,7 @@ impl App {
                     match confirm {
                         DedupeConfirm::SetAside { .. } => self.dispatch_set_aside(cmd_tx),
                         DedupeConfirm::Restore { ids } => self.dispatch_restore(ids, cmd_tx),
+                        DedupeConfirm::Delete { ids, .. } => self.dispatch_delete(ids, cmd_tx),
                     }
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => screen.confirm = None,
@@ -598,6 +600,17 @@ impl App {
         let rows: Vec<(u64, u64)> = screen.aside_rows().iter().map(|e| (e.id, e.run)).collect();
         let cursor = rows.get(screen.aside_cursor).copied();
         let last = rows.len().saturating_sub(1);
+        // The ticked entries, or the one under the cursor when none is.
+        let picked = |screen: &DedupeScreen| -> Vec<u64> {
+            if screen.aside_ticked.is_empty() {
+                cursor.map(|(id, _)| id).into_iter().collect()
+            } else {
+                rows.iter()
+                    .map(|(id, _)| *id)
+                    .filter(|id| screen.aside_ticked.contains(id))
+                    .collect()
+            }
+        };
         let ask = |screen: &mut DedupeScreen, ids: Vec<u64>| {
             if ids.is_empty() {
                 return;
@@ -624,15 +637,20 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
-                let ids = if screen.aside_ticked.is_empty() {
-                    cursor.map(|(id, _)| id).into_iter().collect()
-                } else {
-                    rows.iter()
-                        .map(|(id, _)| *id)
-                        .filter(|id| screen.aside_ticked.contains(id))
-                        .collect()
-                };
+                let ids = picked(screen);
                 ask(screen, ids);
+            }
+            KeyCode::Char('x') => {
+                let ids = picked(screen);
+                let bytes = screen
+                    .aside_rows()
+                    .iter()
+                    .filter(|e| ids.contains(&e.id))
+                    .map(|e| e.stamp.size)
+                    .sum();
+                if !ids.is_empty() {
+                    screen.confirm = Some(DedupeConfirm::Delete { ids, bytes });
+                }
             }
             KeyCode::Char('u') => {
                 let newest = rows.first().map(|(_, run)| *run);
@@ -842,7 +860,7 @@ impl App {
         screen.cancel = Arc::new(AtomicBool::new(false));
         let total = chosen.iter().map(|s| s.extras.len()).sum();
         screen.moving = Some(Moving {
-            restoring: false,
+            kind: DedupeRun::SetAside,
             done: 0,
             total,
         });
@@ -864,7 +882,7 @@ impl App {
             return;
         };
         screen.moving = Some(Moving {
-            restoring: true,
+            kind: DedupeRun::Restore,
             done: 0,
             total: ids.len(),
         });
@@ -877,10 +895,27 @@ impl App {
         });
     }
 
-    /// A set-aside or restore run finished on the worker.
+    fn dispatch_delete(&mut self, ids: Vec<u64>, cmd_tx: &mpsc::Sender<BgCommand>) {
+        self.stop_preview();
+        let Some(screen) = self.dedupe.as_mut() else {
+            return;
+        };
+        screen.moving = Some(Moving {
+            kind: DedupeRun::Delete,
+            done: 0,
+            total: ids.len(),
+        });
+        let _ = cmd_tx.send(BgCommand::DedupeDelete {
+            ids,
+            music_dir: screen.music_root.to_string_lossy().into_owned(),
+            dir: screen.dir.clone(),
+        });
+    }
+
+    /// A set-aside, restore or delete run finished on the worker.
     pub(super) fn on_dedupe_done(
         &mut self,
-        restoring: bool,
+        kind: DedupeRun,
         result: Result<Box<DedupeDone>, String>,
     ) {
         let done = match result {
@@ -901,12 +936,23 @@ impl App {
             library,
         } = *done;
 
-        self.playlists = playlists;
-        self.persist_playlists();
-        self.follow_moved_files(&paths_to_follow(&outcome, restoring));
+        if kind == DedupeRun::Delete {
+            // Plays of a copy that is gone count for the one kept.
+            for entry in &outcome.entries {
+                self.local_plays.fold_into(entry.track_id, entry.kept_id);
+            }
+            if !outcome.entries.is_empty() {
+                self.persist_local_plays();
+            }
+        } else {
+            self.playlists = playlists;
+            self.persist_playlists();
+        }
+        self.follow_moved_files(&paths_to_follow(&outcome, kind == DedupeRun::Restore));
         match library {
-            Ok(lib) => self.install_reread_library(lib),
-            Err(why) => {
+            None => {}
+            Some(Ok(lib)) => self.install_reread_library(lib),
+            Some(Err(why)) => {
                 self.queue_library_reload();
                 self.sync
                     .log
@@ -922,10 +968,15 @@ impl App {
             self.sync.log.push(format!("duplicates: {why}"));
         }
         let moved = outcome.entries.len();
-        let mut note = if restoring {
+        let bytes: u64 = outcome.entries.iter().map(|e| e.stamp.size).sum();
+        let mut note = if kind == DedupeRun::Restore {
             format!("Restored {moved} copy(ies)")
+        } else if kind == DedupeRun::Delete {
+            format!(
+                "Moved {moved} copy(ies), {}, to the trash",
+                super::format_bytes_compact(bytes)
+            )
         } else {
-            let bytes: u64 = outcome.entries.iter().map(|e| e.stamp.size).sum();
             format!(
                 "Set aside {moved} copy(ies), {}",
                 super::format_bytes_compact(bytes)
@@ -964,7 +1015,7 @@ impl App {
         };
         screen.aside_ticked.clear();
         screen.aside_cursor = 0;
-        if restoring {
+        if kind != DedupeRun::SetAside {
             return;
         }
         drop_moved(screen, &outcome);
@@ -1360,12 +1411,12 @@ mod tests {
             ..Default::default()
         };
         app.on_dedupe_done(
-            false,
+            DedupeRun::SetAside,
             Ok(Box::new(DedupeDone {
                 outcome,
                 playlists,
                 listed: Ok(vec![set]),
-                library: Err("reread failed".into()),
+                library: Some(Err("reread failed".into())),
             })),
         );
         assert_eq!(app.sync.queue[0].tracks[0].location, "/m/A/B/1.flac");
@@ -1541,12 +1592,12 @@ mod tests {
     fn moved(app: &mut App, outcome: Outcome) {
         let listed = Ok(outcome.entries.clone());
         app.on_dedupe_done(
-            false,
+            DedupeRun::SetAside,
             Ok(Box::new(DedupeDone {
                 outcome,
                 playlists: Default::default(),
                 listed,
-                library: Err("not reread here".into()),
+                library: Some(Err("not reread here".into())),
             })),
         );
     }
@@ -1771,6 +1822,61 @@ mod tests {
         press(&mut app, &tx, &[KeyCode::Char(']')]);
         assert!(rx.try_recv().is_err());
         assert!(app.dedupe.as_ref().unwrap().note.as_ref().unwrap().1);
+    }
+
+    #[test]
+    fn x_sends_set_aside_copies_to_the_trash_after_a_confirm() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app_with_found();
+        let screen = app.dedupe.as_mut().unwrap();
+        screen.tab = DedupeTab::SetAside;
+        screen.aside = Aside::Ready(vec![
+            entry(0, 5, "/m/A/B/1.mp3", "/m/A/B/1.flac"),
+            entry(1, 9, "/m/A/B/2.mp3", "/m/A/B/2.flac"),
+        ]);
+        press(&mut app, &tx, &[KeyCode::Char('x')]);
+        assert_eq!(
+            app.dedupe.as_ref().unwrap().confirm,
+            Some(DedupeConfirm::Delete {
+                ids: vec![1],
+                bytes: 1_000_000
+            })
+        );
+        assert!(rx.try_recv().is_err(), "x only asks");
+        press(&mut app, &tx, &[KeyCode::Char('y')]);
+        assert!(matches!(rx.try_recv(), Ok(BgCommand::DedupeDelete { ids, .. }) if ids == [1]));
+    }
+
+    #[test]
+    fn a_deleted_copy_hands_its_plays_to_the_kept_one() {
+        let mut app = app_with_found();
+        app.local_plays.record_play(2, 100);
+        app.local_plays.record_play(1, 50);
+        let deleted = entry(0, 5, "/m/A/B/1.mp3", "/m/A/B/1.flac");
+        app.on_dedupe_done(
+            DedupeRun::Delete,
+            Ok(Box::new(DedupeDone {
+                outcome: Outcome {
+                    entries: vec![deleted],
+                    ..Default::default()
+                },
+                playlists: Default::default(),
+                listed: Ok(vec![]),
+                library: None,
+            })),
+        );
+        assert!(app.local_plays.get(2).is_none());
+        assert_eq!(app.local_plays.get(1).unwrap().play_count, 2);
+        let screen = app.dedupe.as_ref().unwrap();
+        assert_eq!(
+            screen.note.as_ref().unwrap().0,
+            "Moved 1 copy(ies), 976.6 KB, to the trash"
+        );
+        assert!(!app
+            .pending_bg_commands
+            .iter()
+            .any(|c| matches!(c, BgCommand::LoadLibrary { .. })));
+        assert!(matches!(&screen.found, Found::Ready(songs) if songs[0].song.extras.len() == 2));
     }
 
     #[test]

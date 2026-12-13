@@ -131,9 +131,17 @@ impl Outcome {
     }
 }
 
+/// Moves a file to the system trash.
+type TrashFn = fn(&Path) -> Result<(), String>;
+
+fn system_trash(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|e| format!("could not move {} to the trash: {e}", path.display()))
+}
+
 /// The set-aside copies of one library.
 pub struct Store {
     dir: PathBuf,
+    trash: TrashFn,
     journal: PathBuf,
     /// As the scan was given it: it names the track-ID registry.
     music_dir: String,
@@ -146,12 +154,19 @@ impl Store {
     pub fn new(dir: PathBuf, music_dir: &str, log: Logger) -> Self {
         let root: PathBuf = Path::new(music_dir).components().collect();
         Store {
+            trash: system_trash,
             journal: super::journal::path_in(&dir, &root),
             dir,
             music_dir: music_dir.to_string(),
             root,
             log,
         }
+    }
+
+    /// The same store with another trash, for tests.
+    #[cfg(all(test, unix))]
+    fn with_trash(self, trash: TrashFn) -> Self {
+        Store { trash, ..self }
     }
 
     /// The copies that can be restored, oldest first.
@@ -385,6 +400,84 @@ impl Store {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Send the entries `wanted` to the system trash, and the cover art
+    /// that sat beside them once nothing set aside from that folder is
+    /// left. Never unlinks: a file the trash will not take stays. An entry
+    /// whose kept copy is no longer in the library is left too, since it
+    /// may be the last copy of its song.
+    pub fn delete(&self, wanted: &[u64]) -> Result<Outcome, String> {
+        self.session(|journal, ids, outcome| {
+            let entries: Vec<SetAside> = journal
+                .state
+                .entries
+                .values()
+                .filter(|(e, stage)| wanted.contains(&e.id) && *stage == Stage::Landed)
+                .map(|(e, _)| e.clone())
+                .collect();
+            for entry in entries {
+                let kept = ids.path_of(entry.kept_id).map(PathBuf::from);
+                let kept_there = kept
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with(&self.root) && k.is_file());
+                let why = if !entry.at.starts_with(&self.dir) {
+                    Some("it is not in the duplicates folder".to_string())
+                } else if !entry.at.is_file() {
+                    Some("it is no longer in the duplicates folder".to_string())
+                } else if !kept_there {
+                    Some(
+                        "the copy kept in its place is no longer in the library, so this may be the last copy; restore it instead"
+                            .to_string(),
+                    )
+                } else {
+                    (self.trash)(&entry.at).err()
+                };
+                if let Some(why) = why {
+                    outcome.skipped.push((entry.at, why));
+                    continue;
+                }
+                let at = entry.at.to_string_lossy().into_owned();
+                ids.retain(|path| path != at);
+                journal.append(Event::Deleted { id: entry.id })?;
+                self.prune(&entry.at);
+                outcome.entries.push(entry);
+            }
+            self.trash_orphaned_sidecars(journal, outcome)
+        })
+    }
+
+    /// Cover art whose folder has nothing set aside from it left, and so
+    /// would never go back.
+    fn trash_orphaned_sidecars(
+        &self,
+        journal: &mut Journal,
+        outcome: &mut Outcome,
+    ) -> Result<(), String> {
+        let folders: Vec<PathBuf> = journal
+            .state
+            .entries
+            .values()
+            .filter_map(|(e, _)| e.from.parent().map(Path::to_path_buf))
+            .collect();
+        let orphaned: Vec<(PathBuf, PathBuf)> = journal
+            .state
+            .sidecars
+            .iter()
+            .filter(|(from, _)| !folders.iter().any(|dir| sidecar_of(from, dir)))
+            .cloned()
+            .collect();
+        for (_, to) in orphaned {
+            if to.exists() {
+                if let Err(why) = (self.trash)(&to) {
+                    outcome.sidecar_errors.push(why);
+                    continue;
+                }
+                self.prune(&to);
+            }
+            journal.append(Event::SidecarGone { to })?;
+        }
+        Ok(())
+    }
+
     /// Put the entries `wanted` back where they were, or beside whatever is
     /// there now. `playlists` is changed along.
     pub fn restore(
@@ -472,17 +565,12 @@ impl Store {
             .iter()
             .filter_map(|e| e.from.parent())
             .collect();
-        let (back, _): (Vec<_>, Vec<_>) =
-            journal
-                .state
-                .sidecars
-                .clone()
-                .into_iter()
-                .partition(|(from, _)| {
-                    folders.iter().any(|dir| {
-                        from.starts_with(dir) || from.parent().is_some_and(|p| dir.starts_with(p))
-                    })
-                });
+        let (back, _): (Vec<_>, Vec<_>) = journal
+            .state
+            .sidecars
+            .clone()
+            .into_iter()
+            .partition(|(from, _)| folders.iter().any(|dir| sidecar_of(from, dir)));
         for (from, to) in back {
             if !to.exists() {
                 journal.append(Event::SidecarBack { to })?;
@@ -667,6 +755,12 @@ impl Store {
     }
 }
 
+/// Whether the sidecar that was at `from` sat beside audio in `dir`: in
+/// it, below it (`Scans/`), or above it (a cover above `CD1`).
+fn sidecar_of(from: &Path, dir: &Path) -> bool {
+    from.starts_with(dir) || from.parent().is_some_and(|p| dir.starts_with(p))
+}
+
 /// `path`, then its numbered siblings, as far as they exist without a gap.
 fn numbered_names(path: &Path) -> impl Iterator<Item = PathBuf> {
     let stem = path
@@ -760,7 +854,8 @@ mod tests {
             crate::track_ids::forget(root.to_str().unwrap());
             crate::cache::forget_dirlib_cache(root.to_str().unwrap());
             let dir = resolve_dir(&root, None).unwrap();
-            let store = Store::new(dir, root.to_str().unwrap(), std::sync::Arc::new(|_| {}));
+            let store = Store::new(dir, root.to_str().unwrap(), std::sync::Arc::new(|_| {}))
+                .with_trash(fake_trash);
             Fixture { base, root, store }
         }
 
@@ -829,6 +924,22 @@ mod tests {
             crate::cache::forget_dirlib_cache(self.root.to_str().unwrap());
             let _ = std::fs::remove_dir_all(&self.base);
         }
+    }
+
+    /// Stands in for the system trash: moves the file under one folder in
+    /// the temp dir, never the user's trash.
+    fn fake_trash(path: &Path) -> Result<(), String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let bin = std::env::temp_dir().join("zytunes-dedupe-trash");
+        std::fs::create_dir_all(&bin).unwrap();
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}-{n}", std::process::id());
+        std::fs::rename(path, bin.join(name)).map_err(|e| e.to_string())
+    }
+
+    fn refusing_trash(_: &Path) -> Result<(), String> {
+        Err("the trash is full".into())
     }
 
     pub(crate) fn song_file(track: Track) -> SongFile {
@@ -1061,6 +1172,95 @@ mod tests {
         let out = f.restore_all(&mut PlaylistStore::new());
         assert_eq!(out.entries[0].at, respelled.join("01 Song.wav"));
         assert!(f.ids().contains_key(&respelled.join("01 Song.wav")));
+        f.forget();
+    }
+
+    #[test]
+    fn deleting_sends_copies_and_their_orphaned_covers_to_the_trash() {
+        let f = Fixture::new("delete");
+        let ids = f.ids();
+        f.set_aside(f.song(), &mut PlaylistStore::new());
+        let library = |f: &Fixture| -> Vec<PathBuf> {
+            f.tree()
+                .into_keys()
+                .filter(|p| p.starts_with("Music"))
+                .collect()
+        };
+        let before = library(&f);
+        let entries = f.store.list().unwrap();
+        let elsewhere = entries
+            .iter()
+            .find(|e| e.from.ends_with(ELSEWHERE))
+            .unwrap();
+        let out = f.store.delete(&[elsewhere.id]).unwrap();
+        assert_eq!(out.entries.len(), 1);
+        assert!(
+            out.skipped.is_empty() && out.sidecar_errors.is_empty(),
+            "{out:#?}"
+        );
+        // The copy, its cover and its scans are gone, folder and all.
+        let left: Vec<PathBuf> = f
+            .tree()
+            .into_keys()
+            .filter(|p| p.starts_with("Duplicates"))
+            .collect();
+        assert_eq!(
+            left,
+            [PathBuf::from("Duplicates/Artist/Album/01 - Song.wav")]
+        );
+        assert_eq!(library(&f), before, "the library is untouched");
+        // Its track ID is dropped; the other copy can still come back.
+        let root = f.root.to_str().unwrap();
+        let log: Logger = std::sync::Arc::new(|_| {});
+        let held = crate::track_ids::with_registry(root, &log, |ids| {
+            ids.path_of(elsewhere.track_id).map(str::to_string)
+        });
+        assert_eq!(held.unwrap(), None);
+        let out = f.restore_all(&mut PlaylistStore::new());
+        assert_eq!(out.entries.len(), 1);
+        let now = f.ids();
+        for name in [KEPT, EXTRA] {
+            assert_eq!(now[&f.root.join(name)], ids[&f.root.join(name)], "{name}");
+        }
+        assert!(f.store.list().unwrap().is_empty());
+        f.forget();
+    }
+
+    #[test]
+    fn a_copy_whose_kept_one_is_gone_is_not_deleted() {
+        let f = Fixture::new("delete-last-copy");
+        f.set_aside(
+            song(f.file(KEPT), vec![f.file(ELSEWHERE)]),
+            &mut PlaylistStore::new(),
+        );
+        std::fs::remove_file(f.root.join(KEPT)).unwrap();
+        let tree = f.tree();
+        let all: Vec<u64> = f.store.list().unwrap().iter().map(|e| e.id).collect();
+        let out = f.store.delete(&all).unwrap();
+        assert!(out.entries.is_empty());
+        assert!(out.skipped[0].1.contains("last copy"), "{out:#?}");
+        assert_eq!(f.tree(), tree);
+        assert_eq!(f.store.list().unwrap().len(), 1);
+        f.forget();
+    }
+
+    #[test]
+    fn a_file_the_trash_refuses_stays_set_aside() {
+        let f = Fixture::new("delete-refused");
+        f.set_aside(f.song(), &mut PlaylistStore::new());
+        let tree = f.tree();
+        let store = Store::new(
+            f.store.dir.clone(),
+            f.root.to_str().unwrap(),
+            std::sync::Arc::new(|_| {}),
+        )
+        .with_trash(refusing_trash);
+        let all: Vec<u64> = store.list().unwrap().iter().map(|e| e.id).collect();
+        let out = store.delete(&all).unwrap();
+        assert!(out.entries.is_empty());
+        assert_eq!(out.skipped.len(), 2);
+        assert_eq!(f.tree(), tree, "nothing was unlinked instead");
+        assert_eq!(store.list().unwrap().len(), 2);
         f.forget();
     }
 

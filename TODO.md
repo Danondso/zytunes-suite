@@ -73,7 +73,6 @@
 - **Stems export** — make it easy to grab separated stem FLACs out of the cache (beyond `[stems] cache_dir` pointing at a convenient disk).
 - **Device dedupe** — Device-mode `U` deletes every older copy at once, keeping the newest, with no confirm and no look at quality. Give it a confirm, and the library Duplicates screen's picks.
 - **CD TUI panel with graphic** — dedicated CD panel art, not just the import overlay.
-- **Trash on delete** — library-side deletes always go to the system trash, never unlink in place.
 
 ## Done
 

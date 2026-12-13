@@ -89,12 +89,20 @@ pub(super) enum Event {
         id: u64,
         to: PathBuf,
     },
+    /// The copy went to the system trash.
+    Deleted {
+        id: u64,
+    },
     /// A cover or cue sheet that followed the last audio out of a folder.
     Sidecar {
         from: PathBuf,
         to: PathBuf,
     },
     SidecarBack {
+        to: PathBuf,
+    },
+    /// The audio it sat beside was deleted, and it went to the trash too.
+    SidecarGone {
         to: PathBuf,
     },
     /// Everything above is finished, track IDs included.
@@ -193,8 +201,13 @@ impl State {
                 let (entry, _) = self.entries.remove(&id).ok_or_else(|| unknown(id))?;
                 self.unsaved.push((entry.at, to, entry.track_id));
             }
+            Event::Deleted { id } => {
+                self.entries.remove(&id).ok_or_else(|| unknown(id))?;
+            }
             Event::Sidecar { from, to } => self.sidecars.push((from, to)),
-            Event::SidecarBack { to } => self.sidecars.retain(|(_, at)| *at != to),
+            Event::SidecarBack { to } | Event::SidecarGone { to } => {
+                self.sidecars.retain(|(_, at)| *at != to);
+            }
         }
         Ok(())
     }
