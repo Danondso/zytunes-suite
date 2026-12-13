@@ -63,6 +63,97 @@ fn spawn_inbox_fingerprints(
     }
 }
 
+/// A copy already on the device that a sync replaces.
+#[derive(Debug, Clone, PartialEq)]
+enum OldCopy {
+    /// Removed by object ID, which no upload can take over.
+    Id { path: String, id: u32 },
+    /// Removed by path: the backend never uploads onto a path that is in
+    /// use, so the path stays the old copy's.
+    Path(String),
+}
+
+/// Pin each copy a sync item replaces to the object it is before the
+/// upload, so removing it afterwards cannot hit the new copy: on a Zune a
+/// new upload can have the old one's path. A copy that is no longer there
+/// is dropped. `Err` only when the device went away.
+fn pin_old_copies(
+    s: &mut dyn DeviceSession,
+    targets: &[(String, u64)],
+    event_tx: &mpsc::Sender<BgEvent>,
+) -> Result<Vec<OldCopy>, DeviceError> {
+    let mut pinned: Vec<OldCopy> = Vec::new();
+    for (path, oid) in targets {
+        let copy = match u32::try_from(*oid) {
+            Ok(id) if id > 0 => OldCopy::Id {
+                path: path.clone(),
+                id,
+            },
+            _ => match s.object_id_of(path) {
+                Ok(Some(id)) => OldCopy::Id {
+                    path: path.clone(),
+                    id: id as u32,
+                },
+                Ok(None) => OldCopy::Path(path.clone()),
+                Err(e) if is_device_gone(&e) => return Err(e),
+                Err(e) => {
+                    let _ = event_tx.send(BgEvent::SyncMessage(format!(
+                        "  {path} is no longer on the device ({e})"
+                    )));
+                    continue;
+                }
+            },
+        };
+        let duplicate = pinned.iter().any(|p| match (p, &copy) {
+            (OldCopy::Id { id: a, .. }, OldCopy::Id { id: b, .. }) => a == b,
+            (a, b) => a == b,
+        });
+        if !duplicate {
+            pinned.push(copy);
+        }
+    }
+    Ok(pinned)
+}
+
+/// Remove `old` now that its replacement (`new_id`) is on the device.
+/// Returns the paths removed, and whether the device went away (the rest
+/// were not tried). A copy that will not go is reported and left.
+fn remove_old_copies(
+    s: &mut dyn DeviceSession,
+    old: &[OldCopy],
+    new_id: u64,
+    event_tx: &mpsc::Sender<BgEvent>,
+) -> (Vec<String>, bool) {
+    if !old.is_empty() {
+        let n = old.len();
+        let _ = event_tx.send(BgEvent::SyncMessage(format!(
+            "  Replacing {n} existing {}",
+            if n == 1 { "copy" } else { "copies" }
+        )));
+    }
+    let mut removed = Vec::new();
+    for copy in old {
+        let (path, result) = match copy {
+            OldCopy::Id { id, .. } if u64::from(*id) == new_id => continue,
+            OldCopy::Id { path, id } => (path, s.rm_by_id(*id)),
+            OldCopy::Path(path) => (path, s.rm(path)),
+        };
+        match result {
+            Ok(()) => removed.push(path.clone()),
+            Err(e) => {
+                let gone = is_device_gone(&e);
+                let _ = event_tx.send(BgEvent::SyncMessage(format!(
+                    "  Could not remove the old copy {path}: {e}"
+                )));
+                if gone {
+                    return (removed, true);
+                }
+            }
+        }
+    }
+    (removed, false)
+}
+
 /// True when `err` indicates the MTP session is effectively dead and no
 /// further bulk ops on this session will succeed — only a physical replug
 /// recovers.
@@ -1930,65 +2021,32 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                                 None => item.location.clone(),
                             };
 
-                            // Overwrite: remove any on-device copies the app
-                            // matched for this track before the new file
-                            // lands. Covers both "user re-queued a track
-                            // that's already there" and "sweep pre-existing
-                            // duplicates as a side effect". On a fatal USB
-                            // cascade (is_device_gone), abort the sync
-                            // before we even try to upload.
-                            let mut overwrite_aborted = false;
-                            if !item.overwrite_targets.is_empty() {
-                                let n = item.overwrite_targets.len();
-                                let _ = event_tx.send(BgEvent::SyncMessage(format!(
-                                    "  Overwriting {} existing {}",
-                                    n,
-                                    if n == 1 { "copy" } else { "copies" }
-                                )));
-                                for (path, oid) in &item.overwrite_targets {
-                                    let result = if *oid > 0 {
-                                        s.rm_by_id(*oid as u32)
-                                    } else {
-                                        s.rm(path)
-                                    };
-                                    match result {
-                                        Ok(()) => {
-                                            let _ = event_tx
-                                                .send(BgEvent::DeviceTrackRemoved(path.clone()));
-                                        }
-                                        Err(e) => {
-                                            let gone = is_device_gone(&e);
-                                            let _ = event_tx.send(BgEvent::SyncMessage(format!(
-                                                "  Remove failed for {}: {}",
-                                                path, e
-                                            )));
-                                            if gone {
-                                                session_dead = true;
-                                                overwrite_aborted = true;
-                                                break;
-                                            }
-                                            // Non-fatal remove failures leave the
-                                            // orphan copy on device; we still
-                                            // proceed to upload so the user at
-                                            // least gets the new version.
-                                        }
-                                    }
+                            // Copies already on the device are replaced,
+                            // but only once the new one is there: pinned
+                            // now, removed after a good upload, kept when
+                            // the upload fails.
+                            let old_copies = match pin_old_copies(
+                                s.as_mut(),
+                                &item.overwrite_targets,
+                                &event_tx,
+                            ) {
+                                Ok(copies) => copies,
+                                Err(_) => {
+                                    session_dead = true;
+                                    failed += 1;
+                                    let remaining = sync_queue.len();
+                                    let _ = event_tx.send(BgEvent::SyncTrackDone {
+                                        track_name: item.name.clone(),
+                                        success: false,
+                                        error: Some("Device disconnected".into()),
+                                    });
+                                    let _ = event_tx.send(BgEvent::SyncMessage(format!(
+                                        "Device disconnected — aborting sync ({} track(s) skipped). Replug and reconnect.",
+                                        remaining
+                                    )));
+                                    break;
                                 }
-                            }
-                            if overwrite_aborted {
-                                failed += 1;
-                                let remaining = sync_queue.len();
-                                let _ = event_tx.send(BgEvent::SyncTrackDone {
-                                    track_name: item.name.clone(),
-                                    success: false,
-                                    error: Some("Device disconnected during overwrite".into()),
-                                });
-                                let _ = event_tx.send(BgEvent::SyncMessage(format!(
-                                    "Device disconnected — aborting sync ({} track(s) skipped). Replug and reconnect.",
-                                    remaining
-                                )));
-                                break;
-                            }
+                            };
 
                             let _ = event_tx.send(BgEvent::SyncMessage(format!(
                                 "[{}/{}] Uploading \"{}\"...",
@@ -2007,6 +2065,14 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                                     success += 1;
                                     let _ = event_tx
                                         .send(BgEvent::SyncMessage(format!("  OK (id: {})", id)));
+                                    let (removed, removal_gone) =
+                                        remove_old_copies(s.as_mut(), &old_copies, id, &event_tx);
+                                    // Before the add: the app drops the old
+                                    // copies by name, which a new copy listed
+                                    // under the same name would match too.
+                                    for path in removed {
+                                        let _ = event_tx.send(BgEvent::DeviceTrackRemoved(path));
+                                    }
                                     let _ = event_tx.send(BgEvent::SyncTrackDone {
                                         track_name: item.name.clone(),
                                         success: true,
@@ -2032,6 +2098,15 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                                         ..Default::default()
                                     };
                                     let _ = event_tx.send(BgEvent::DeviceTrackAdded(entry));
+                                    if removal_gone {
+                                        session_dead = true;
+                                        let remaining = sync_queue.len();
+                                        let _ = event_tx.send(BgEvent::SyncMessage(format!(
+                                            "Device disconnected — aborting sync ({} track(s) skipped). Replug and reconnect.",
+                                            remaining
+                                        )));
+                                        break;
+                                    }
                                     // Update storage info every 5 tracks (avoid per-track USB overhead).
                                     // Also fire on the last pending item so the final usage is fresh.
                                     if processed.is_multiple_of(5) || sync_queue.is_empty() {
@@ -2053,8 +2128,13 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                                 Err(e) => {
                                     failed += 1;
                                     let gone = is_device_gone(&e);
+                                    let kept = if old_copies.is_empty() {
+                                        ""
+                                    } else {
+                                        " (the copy already on the device was kept)"
+                                    };
                                     let _ = event_tx
-                                        .send(BgEvent::SyncMessage(format!("  FAILED: {}", e)));
+                                        .send(BgEvent::SyncMessage(format!("  FAILED: {e}{kept}")));
                                     let _ = event_tx.send(BgEvent::SyncTrackDone {
                                         track_name: item.name.clone(),
                                         success: false,
@@ -3806,6 +3886,157 @@ fn parse_storage_line(line: &str) -> Option<StorageInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod replacing_old_copies {
+        use super::*;
+        use zytunes::mtp::parse::DeviceEntry;
+
+        /// A device that removes by ID or path and records what it did.
+        #[derive(Default)]
+        struct Device {
+            /// `object_id_of` answers: path → ID, or absent for an error.
+            ids: HashMap<String, u64>,
+            /// Backend without IDs: `object_id_of` says `None`.
+            no_ids: bool,
+            removed: Vec<String>,
+            /// Removals that fail, by ID or path.
+            fail: HashMap<String, DeviceError>,
+        }
+
+        impl DeviceSession for Device {
+            fn ls(&mut self, _: &str) -> Result<Vec<DeviceEntry>, DeviceError> {
+                Ok(Vec::new())
+            }
+            fn import_track(
+                &mut self,
+                _: &str,
+                _: Option<&zytunes::mtp::TrackMeta>,
+            ) -> Result<u64, DeviceError> {
+                unreachable!()
+            }
+            fn object_id_of(&mut self, path: &str) -> Result<Option<u64>, DeviceError> {
+                if self.no_ids {
+                    return Ok(None);
+                }
+                if let Some(e) = self.fail.get(path) {
+                    return Err(e.clone());
+                }
+                match self.ids.get(path) {
+                    Some(id) => Ok(Some(*id)),
+                    None => Err(format!("Path not found: {path}").into()),
+                }
+            }
+            fn rm(&mut self, path: &str) -> Result<(), DeviceError> {
+                self.remove(path.to_string())
+            }
+            fn rm_by_id(&mut self, id: u32) -> Result<(), DeviceError> {
+                self.remove(format!("#{id}"))
+            }
+            fn cleanup_empty_folders(&mut self) -> Result<usize, DeviceError> {
+                Ok(0)
+            }
+            fn get_storage_info(&mut self) -> Result<(u64, u64), DeviceError> {
+                Ok((0, 0))
+            }
+            fn collect_all_tracks(&mut self, _: &str) -> Result<Vec<DeviceEntry>, DeviceError> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl Device {
+            fn remove(&mut self, what: String) -> Result<(), DeviceError> {
+                if let Some(e) = self.fail.get(&what) {
+                    return Err(e.clone());
+                }
+                self.removed.push(what);
+                Ok(())
+            }
+        }
+
+        fn target(path: &str, id: u64) -> (String, u64) {
+            (path.to_string(), id)
+        }
+
+        #[test]
+        fn a_copy_listed_without_an_id_is_pinned_to_its_object_first() {
+            // The new upload will have the same path, so it must be the
+            // object found before the upload that goes, not the path.
+            let (tx, _rx) = mpsc::channel();
+            let mut device = Device {
+                ids: HashMap::from([("/Music/A/B/Song.mp3".to_string(), 40)]),
+                ..Default::default()
+            };
+            let targets = [
+                target("/Music/A/B/Song.mp3", 0),
+                target("/Music/A/B/Song (1).mp3", 41),
+                target("/Music/A/B/Gone.mp3", 0),
+                // Listed twice (an index with stale rows): removed once.
+                target("/Music/A/B/Song (1).mp3", 41),
+            ];
+            let old = pin_old_copies(&mut device, &targets, &tx).unwrap();
+            assert_eq!(old.len(), 2, "{old:?}");
+            assert!(device.removed.is_empty(), "nothing goes before the upload");
+            let (removed, gone) = remove_old_copies(&mut device, &old, 99, &tx);
+            assert_eq!(device.removed, ["#40", "#41"]);
+            assert_eq!(removed, ["/Music/A/B/Song.mp3", "/Music/A/B/Song (1).mp3"]);
+            assert!(!gone);
+        }
+
+        #[test]
+        fn the_new_copy_is_never_removed() {
+            let (tx, _rx) = mpsc::channel();
+            let mut device = Device::default();
+            let old = pin_old_copies(&mut device, &[target("/Music/A/B/Song.mp3", 7)], &tx);
+            let (removed, _) = remove_old_copies(&mut device, &old.unwrap(), 7, &tx);
+            assert!(removed.is_empty() && device.removed.is_empty());
+        }
+
+        #[test]
+        fn a_backend_without_ids_removes_by_path_after_the_upload() {
+            let (tx, _rx) = mpsc::channel();
+            let mut device = Device {
+                no_ids: true,
+                ..Default::default()
+            };
+            let old = pin_old_copies(&mut device, &[target("A/B/Song.mp3", 0)], &tx).unwrap();
+            remove_old_copies(&mut device, &old, 1, &tx);
+            assert_eq!(device.removed, ["A/B/Song.mp3"]);
+        }
+
+        #[test]
+        fn a_copy_that_will_not_go_is_left_and_a_dead_device_stops() {
+            let (tx, _rx) = mpsc::channel();
+            let mut device = Device {
+                fail: HashMap::from([
+                    ("#1".to_string(), "busy".into()),
+                    (
+                        "#2".to_string(),
+                        DeviceError::DeviceGone("unplugged".into()),
+                    ),
+                ]),
+                ..Default::default()
+            };
+            let targets = [target("a", 1), target("b", 2), target("c", 3)];
+            let old = pin_old_copies(&mut device, &targets, &tx).unwrap();
+            let (removed, gone) = remove_old_copies(&mut device, &old, 9, &tx);
+            assert!(removed.is_empty() && gone);
+            assert!(device.removed.is_empty(), "nothing after the device went");
+        }
+
+        #[test]
+        fn a_dead_device_while_pinning_is_an_error() {
+            let (tx, _rx) = mpsc::channel();
+            let gone = DeviceError::DeviceGone("unplugged".into());
+            let mut device = Device {
+                fail: HashMap::from([("dead".to_string(), gone)]),
+                ..Default::default()
+            };
+            // A path that is not there is a copy already gone: dropped.
+            let old = pin_old_copies(&mut device, &[target("missing", 0)], &tx);
+            assert!(old.unwrap().is_empty());
+            assert!(pin_old_copies(&mut device, &[target("dead", 0)], &tx).is_err());
+        }
+    }
 
     mod disc_lookup {
         use super::super::*;

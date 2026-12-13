@@ -1304,6 +1304,10 @@ impl DeviceSession for NativeSession {
         Ok(())
     }
 
+    fn object_id_of(&mut self, device_path: &str) -> Result<Option<u64>, DeviceError> {
+        self.resolve_path(device_path).map(|h| Some(u64::from(h)))
+    }
+
     fn rm_by_id(&mut self, object_id: u32) -> Result<(), DeviceError> {
         self.delete_recursive(object_id)?;
         self.cache.remove_by_id(object_id);

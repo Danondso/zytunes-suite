@@ -6198,7 +6198,8 @@ impl App {
         let mut forward: Vec<SyncItem> = item.tracks.clone();
         let mut overwrite_total = 0usize;
         for it in &mut forward {
-            it.overwrite_targets = find_device_copies(&self.device, &it.artist, &it.name);
+            it.overwrite_targets =
+                find_device_copies(&self.device, &it.artist, &it.album, &it.name);
             overwrite_total += it.overwrite_targets.len();
         }
         if forward.is_empty() {
@@ -6375,7 +6376,8 @@ impl App {
             .collect();
         let mut overwrite_total = 0usize;
         for it in &mut items {
-            it.overwrite_targets = find_device_copies(&self.device, &it.artist, &it.name);
+            it.overwrite_targets =
+                find_device_copies(&self.device, &it.artist, &it.album, &it.name);
             overwrite_total += it.overwrite_targets.len();
         }
         let n = items.len();
@@ -7215,42 +7217,39 @@ fn is_on_device(artist: &str, name: &str, device: &DeviceState) -> bool {
     device.contains_track(&artist_key, &name_key)
 }
 
-/// Find every on-device track whose normalized (artist, name) matches the
-/// supplied pair. Returns `(device_path, object_id)` tuples — used by
-/// `execute_sync` to populate `SyncItem::overwrite_targets` so re-queuing a
-/// track wipes its existing on-device copies (including pre-existing
-/// duplicates) before the new upload lands. Returns an empty vec if the
-/// device isn't connected or the track isn't on it.
-pub fn find_device_copies(device: &DeviceState, artist: &str, name: &str) -> Vec<(String, u64)> {
+/// Find every on-device copy of the track `artist` / `album` / `name`:
+/// the copies a sync of it replaces. Returns `(device_path, object_id)`
+/// tuples, every copy where there are several (earlier sync mistakes), or
+/// none when the device isn't connected or doesn't have it.
+///
+/// The match is exact, ignoring only case, edge punctuation and a leading
+/// track number (`01 Song`): whatever it returns is deleted from the device.
+/// "Song (Live)", another album's "Song", and "Song" inside a longer title
+/// are not copies.
+pub fn find_device_copies(
+    device: &DeviceState,
+    artist: &str,
+    album: &str,
+    name: &str,
+) -> Vec<(String, u64)> {
     if device.status != DeviceStatus::Connected {
         return Vec::new();
     }
+    let title = |s: &str| normalize_for_match(zytunes::strip_track_number(s.trim()));
     let artist_key = normalize_for_match(artist);
-    let name_key = normalize_for_match(name);
-    let stripped_key = normalize_for_match(zytunes::strip_track_number(name.trim()));
-
-    let mut out = Vec::new();
-    for tracks in device.album_tracks.values() {
-        for t in tracks {
-            if normalize_for_match(&t.artist) != artist_key {
-                continue;
-            }
-            let t_name_key = normalize_for_match(&t.name);
-            let t_stripped_key = normalize_for_match(zytunes::strip_track_number(t.name.trim()));
-            // Bidirectional match — handles filenames with added/stripped
-            // track-number prefixes, matching the same fallback
-            // `DeviceState::contains_track` does for on/off-device tags.
-            let matches = t_name_key == name_key
-                || t_name_key == stripped_key
-                || t_stripped_key == name_key
-                || t_name_key.contains(&name_key)
-                || name_key.contains(&t_name_key);
-            if matches {
-                out.push((t.device_path.clone(), t.object_id));
-            }
-        }
-    }
-    out
+    let album_key = normalize_for_match(album);
+    let name_key = title(name);
+    device
+        .album_tracks
+        .values()
+        .flatten()
+        .filter(|t| {
+            normalize_for_match(&t.artist) == artist_key
+                && normalize_for_match(&t.album) == album_key
+                && title(&t.name) == name_key
+        })
+        .map(|t| (t.device_path.clone(), t.object_id))
+        .collect()
 }
 
 /// Sort a track list for album→track view. Disc number first, then track
@@ -8038,14 +8037,73 @@ mod tests {
         );
         build_match_sets(&mut device);
 
-        let copies = find_device_copies(&device, "Queen", "Bohemian Rhapsody");
+        let copies = find_device_copies(
+            &device,
+            "Queen",
+            "A Night at the Opera",
+            "Bohemian Rhapsody",
+        );
         let mut oids: Vec<u64> = copies.iter().map(|(_, oid)| *oid).collect();
         oids.sort();
         assert_eq!(oids, vec![10, 11], "both duplicate copies must be returned");
 
         // Disconnected device returns no matches even if the index is populated.
         device.status = DeviceStatus::Disconnected;
-        assert!(find_device_copies(&device, "Queen", "Bohemian Rhapsody").is_empty());
+        assert!(find_device_copies(
+            &device,
+            "Queen",
+            "A Night at the Opera",
+            "Bohemian Rhapsody"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn find_device_copies_takes_only_the_same_track() {
+        // Whatever comes back is deleted from the device, so near misses
+        // must not: a live take, a longer title, another album's song.
+        let track = |album: &str, name: &str, id: u64| DeviceTrackInfo {
+            name: name.into(),
+            device_path: format!("/Music/Radiohead/{album}/{name}.mp3"),
+            object_id: id,
+            artist: "Radiohead".into(),
+            album: album.into(),
+            track_number: None,
+            disc_number: None,
+            play_count: None,
+            rating: None,
+            skip_count: None,
+            duration_ms: None,
+        };
+        let mut device = DeviceState::new();
+        device.status = DeviceStatus::Connected;
+        device.album_tracks.insert(
+            ("Radiohead".into(), "Pablo Honey".into()),
+            vec![
+                track("Pablo Honey", "Creep", 1),
+                track("Pablo Honey", "02 creep", 2),
+                track("Pablo Honey", "Creep (Acoustic)", 3),
+                track("Pablo Honey", "Creeping", 4),
+                track("Pablo Honey", "Cree", 5),
+            ],
+        );
+        device.album_tracks.insert(
+            ("Radiohead".into(), "The Best Of".into()),
+            vec![track("The Best Of", "Creep", 6)],
+        );
+        let mut ids: Vec<u64> = find_device_copies(&device, "radiohead", "Pablo Honey", "Creep")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, [1, 2]);
+        let ids: Vec<u64> =
+            find_device_copies(&device, "Radiohead", "Pablo Honey", "Creep (Acoustic)")
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect();
+        assert_eq!(ids, [3]);
+        assert!(find_device_copies(&device, "Radiohead", "OK Computer", "Creep").is_empty());
     }
 
     #[test]
