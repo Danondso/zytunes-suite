@@ -1,3 +1,4 @@
+mod dedupe;
 mod disc;
 mod metadata;
 mod util;
@@ -263,7 +264,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Toast overlay. While the tag manager is open the toast is drawn
     // after it instead (see below).
     let toast = app.toast_message.as_ref();
-    if let (Some((msg, _, is_error)), None) = (toast, &app.tag_manager) {
+    if let (Some((msg, _, is_error)), None, None) = (toast, &app.tag_manager, &app.dedupe) {
         draw_toast(f, app, msg, *is_error);
     }
 
@@ -292,6 +293,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     // only the log.
     if app.tag_manager.is_some() {
         draw_tag_manager_overlay(f, app);
+        if let Some((msg, _, is_error)) = toast {
+            draw_toast(f, app, msg, *is_error);
+        }
+    }
+
+    // Like the tag manager's, the screen's alerts go on top of it.
+    if app.dedupe.is_some() {
+        dedupe::draw_dedupe(f, app);
         if let Some((msg, _, is_error)) = toast {
             draw_toast(f, app, msg, *is_error);
         }
@@ -2863,6 +2872,9 @@ fn draw_help_overlay(f: &mut Frame, app: &App) {
         "  I           Show track info (TrackList panel)",
         "  m           MusicBrainz tag manager (Albums / TrackList)",
         "  F           File + enrich (inbox / artist / album)",
+        "  U           Duplicates: find second copies, set them aside, put them back",
+        "              ([ / ] or s there: previous / next artist that has some;",
+        "              p plays the highlighted copy, from the same spot as the last)",
         "",
         "  Sync",
         "  a           Add track to queue",

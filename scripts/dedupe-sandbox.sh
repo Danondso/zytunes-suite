@@ -56,4 +56,9 @@ target="${CARGO_TARGET_DIR:-$repo/target}/release"
 if $report; then
     exec "${run[@]}" "$target/zytunes" dedupe "$@"
 fi
+if ! [[ -t 0 && -t 1 ]]; then
+    echo "The albums are in $sandbox/Music. The TUI needs a terminal:" >&2
+    echo "run $0 in one (no arguments reopens the sandbox)." >&2
+    exit 1
+fi
 exec "${run[@]}" "$target/zytunes-tui"

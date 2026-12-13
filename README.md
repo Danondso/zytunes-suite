@@ -22,6 +22,7 @@ A Rust tool for syncing music (and photos/videos on Zune) to a Microsoft Zune, c
 - **Music dump** — `dump <dir>` copies every track off the connected Zune, iPod, or GoGear into `<dir>/Artist/Album/`, byte for byte (tags and art as the device holds them). iPod files, stored under hashed names, are named `NN - Title` from the iTunesDB. Nothing in `<dir>` is overwritten: a different file at a name gets a numbered sibling (`Song (2).mp3`). Re-running skips tracks already copied, so after an unplug or a dead USB session, replug and run it again to continue. In the TUI, `B` in Device mode does the same into `dump_dir` (config; default `~/zytunes-dump`)
 - **Music library sync** — `sync <type> <name>` syncs tracks by artist, album, or track name by scanning a local music folder. Detects duplicates already on device and skips them. The TUI's queued sync replaces them instead: a track whose artist, album and title (ignoring case and a leading track number) match a copy on the device is uploaded again, and the old copy is removed only once the new one is there. A failed upload keeps the old copy. "Song (Live)", or the same title on another album, is not replaced
 - **Duplicate report** — `dedupe` lists the songs an album holds more than once and says which copy is worth keeping. It only reads; nothing is moved or deleted. Narrow it with `--artist <name>` and `--album <name>` (any part of the name, repeatable). Tags suggest the candidates and the decoded audio decides, so a live take under the same title is not reported. Files that play to the end without errors come first, then lossless over lossy, then the higher bitrate, then the clearly longer copy. A copy that is only shorter than another is not taken for damaged (it may be another edit or master): the gap is marked `check`. Copies it is not sure about (other length, other track number or title, a format it cannot decode such as WMA or Opus) are marked `check` with the reason. Only copies within one album count. `--explain` adds how closely each pair matched
+- **Duplicates screen** — `U` in Library mode compares the selected artist or album the same way (`A` there widens it to the whole library, and `]`/`s` and `[` step to the next or previous artist that has a second copy, passing over the ones that do not) and lists each song with the copy to keep and the copies to set aside. Sure copies start ticked, doubtful ones (`check`) do not, and each says why. `←`/`→` chooses another copy to keep. `Enter` asks, then moves the ticked copies to `Duplicates/` beside the music folder (or `dedupe_dir`), keeping the `Artist/Album/` path; nothing is deleted. Playlists point at the kept copy, a kept `Song (2)` takes the plain name the extra gave up, and cover art follows once a folder has no music left. The Set aside tab puts copies back where they were (`r`, or `u` for the last run), with their play counts, playlist places and cover art; a name taken since gets a numbered one. Files playing or being split, and everything during a device transfer, are left alone. Every move is written to a journal in the duplicates folder first, so a run cut off by a crash or power cut is repaired the next time the screen opens
 - **Library scan** — `scan` pre-warms the directory-library cache without opening the TUI. With `fingerprinting` left on it also computes Chromaprint up front, so the TUI's background pass has nothing left to do
 - **Photo & video sync (Zune)** — `photo-sync [dir]` and `video-sync [dir]` push images and videos to the Zune's Pictures/Video stores. Videos are transcoded to WMV2/WMAv2 via ffmpeg; photos are JPEG-normalised and resized to fit 240×320. iPod photo/video sync is not implemented
 - **Auto-transcoding (audio)** — formats the connected device does not play natively are transcoded via pure-Rust symphonia + LAME (MP3) or ffmpeg (FLAC→ALAC on iPod). Default MP3 quality is LAME `-V 2` (~190 kbps VBR); override with `--quality` / `-q`, `ZYTUNES_TRANSCODE_QUALITY`, or `transcode_quality` in config (`v0` / `v2` / `v4` / `cbr-128` / `cbr-192` / `cbr-256` / `cbr-320`). Sync and push encode those tracks in parallel (rayon) before sequential USB upload. Zune album art is resized to 200×200 JPEG. The M4A/ALAC→MP3 path trims trailing silence leaked by symphonia's unapplied `elst` edit-list atoms
@@ -128,6 +129,7 @@ Bindings are context-sensitive. An open modal (search, help, CD import, tag mana
 | `A` | Add all visible tracks (TrackList panel) |
 | `m` | Open the MusicBrainz tag manager (Library Albums or TrackList, library loaded) |
 | `F` | File + enrich: re-sort into `{AlbumArtist}/{Album}` after a MusicBrainz diff (Library mode). Sidebar artist files every album, sidebar album or Albums panel that album, TrackList the selected row's album |
+| `U` | Duplicates screen for the selected artist or album (Library mode; same selection as `F`) |
 | `+` | Add the selected track to a playlist (Library TrackList) |
 | `G` | Open the playlist generation form (seeded by the focused artist/album/track when invoked from Library) |
 
@@ -244,6 +246,25 @@ Inside the import overlay:
 | `c` / `C` / `X`/`E` | Collapse focused track / collapse all / expand all |
 | `j`/`k` or arrows | Move focus |
 | `L` | On the done screen of an apply that failed on some tracks: dump the log (as `L` does elsewhere) and keep the list of failed tracks up. `Esc` there goes back to search if the library reread also failed; any other key closes |
+
+**Duplicates** (`U`)
+
+| Key | Action |
+|-----|--------|
+| `Tab` | Switch between Found and Set aside |
+| `j`/`k` or arrows, `PgUp`/`PgDn` | Move |
+| `Space` | Found: tick a copy, or on the kept row every copy of the song. Set aside: tick an entry |
+| `←` / `→` | Found: choose the copy to keep. On a copy, keep that one; on the kept row, step through the copies. The copy kept until then is ticked to set aside; the others are unticked, since they were compared with it and not with the new choice |
+| `]` / `s` | Next artist that holds a second copy; artists with none are passed over, first by their tags, then by their audio. The sidebar follows |
+| `[` | Previous artist that holds a second copy |
+| `p` | Play the highlighted copy (Set aside: the file in the duplicates folder); again to pause and resume. Moving to another copy of the same song and pressing `p` switches to it at the same position without a gap (staying paused if paused), to compare close matches by ear; another song starts from the top. These plays do not count in play stats, and setting aside or restoring stops them |
+| `<` / `>` | Seek back / forward 5 seconds |
+| `A` | Compare the whole library |
+| `Enter` | Found: set the ticked copies aside, after a confirm. When the screen is on an artist, a clean run then goes on to the next artist that has copies; a run that left a file behind raises an alert and stays |
+| `r` | Set aside: put the ticked entries back (the one under the cursor when none is ticked), after a confirm |
+| `u` | Set aside: put the whole last run back, after a confirm |
+| `L` | Dump the log, as elsewhere: what was left where it was, and why |
+| `Esc` / `q` | Close; while moving, stop after the current song |
 
 **General**
 

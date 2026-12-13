@@ -32,6 +32,90 @@ fn spawn_acoustic_backfill(gen: u64, dir: String, event_tx: mpsc::Sender<BgEvent
     }
 }
 
+/// Compare tracks for duplicates off the worker: decoding takes minutes on
+/// a whole library. A pool of `threads` keeps cores free for playback.
+fn spawn_find_duplicates(
+    gen: u64,
+    tracks: Vec<zytunes::library::Track>,
+    threads: usize,
+    cancel: Arc<AtomicBool>,
+    event_tx: &mpsc::Sender<BgEvent>,
+) {
+    let tx = event_tx.clone();
+    let spawned = thread::Builder::new()
+        .name("dedupe-compare".into())
+        .spawn(move || {
+            let find = || {
+                zytunes::dedupe::find_duplicates(
+                    tracks.iter(),
+                    &zytunes::dedupe::Scope::default(),
+                    &|done, total| {
+                        let _ = tx.send(BgEvent::DuplicatesProgress { gen, done, total });
+                    },
+                    &|| cancel.load(Ordering::Relaxed),
+                )
+            };
+            let report = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+                Ok(pool) => pool.install(find),
+                Err(_) => find(),
+            };
+            let _ = tx.send(BgEvent::DuplicatesFound {
+                gen,
+                report: Ok(report),
+            });
+        });
+    if let Err(e) = spawned {
+        let _ = event_tx.send(BgEvent::DuplicatesFound {
+            gen,
+            report: Err(format!("the comparing thread failed to start: {e}")),
+        });
+    }
+}
+
+fn dedupe_store(
+    dir: std::path::PathBuf,
+    music_dir: &str,
+    event_tx: &mpsc::Sender<BgEvent>,
+) -> zytunes::dedupe::Store {
+    let log_tx = event_tx.clone();
+    let log: zytunes::cache::Logger = Arc::new(move |msg: &str| {
+        let _ = log_tx.send(BgEvent::SyncMessage(msg.to_string()));
+    });
+    zytunes::dedupe::Store::new(dir, music_dir, log)
+}
+
+/// After a set-aside or restore: list the folder and reread the library
+/// at the paths that changed.
+fn finish_dedupe(
+    store: &zytunes::dedupe::Store,
+    result: Result<zytunes::dedupe::Outcome, String>,
+    playlists: zytunes::playlist_store::PlaylistStore,
+    music_dir: &str,
+    fingerprint: bool,
+    event_tx: &mpsc::Sender<BgEvent>,
+) -> Result<Box<DedupeDone>, String> {
+    let outcome = result?;
+    let log_tx = event_tx.clone();
+    let log: zytunes::cache::Logger = Arc::new(move |msg: &str| {
+        let _ = log_tx.send(BgEvent::SyncMessage(msg.to_string()));
+    });
+    let (paths, vacated) = outcome.library_paths(std::path::Path::new(music_dir));
+    let library = zytunes::dirlib::DirectoryLibrary::reread_paths_after(
+        music_dir,
+        &paths,
+        &vacated,
+        fingerprint,
+        &log,
+    )
+    .map(|l| Box::new(l) as Box<dyn zytunes::library::MusicLibrary + Send>);
+    Ok(Box::new(DedupeDone {
+        listed: store.list(),
+        outcome,
+        playlists,
+        library,
+    }))
+}
+
 /// Chromaprint inbox drops off the worker thread. The tracks are handed
 /// over only after `spawn` succeeds so a failure still delivers
 /// `InboxScanned` and the poll does not stay in flight.
@@ -449,6 +533,24 @@ use zytunes::{
     transcode_paths_parallel, will_transcode, Mp3Quality,
 };
 
+/// What a set-aside or restore run left behind, for the app.
+pub struct DedupeDone {
+    pub outcome: zytunes::dedupe::Outcome,
+    pub playlists: zytunes::playlist_store::PlaylistStore,
+    /// The duplicates folder afterwards.
+    pub listed: Result<Vec<zytunes::dedupe::SetAside>, String>,
+    /// The library reread at the paths that changed.
+    pub library: Result<Box<dyn zytunes::library::MusicLibrary + Send>, String>,
+}
+
+impl std::fmt::Debug for DedupeDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DedupeDone")
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Commands sent from the main TUI thread to the background worker.
 pub enum BgCommand {
     LoadLibrary {
@@ -487,6 +589,40 @@ pub enum BgCommand {
         dest: std::path::PathBuf,
     },
     CancelSync,
+    /// Compare `tracks` for songs held twice, on a thread of its own with
+    /// `threads` decoding. `DuplicatesProgress` then `DuplicatesFound`,
+    /// both carrying `gen`.
+    FindDuplicates {
+        gen: u64,
+        tracks: Vec<zytunes::library::Track>,
+        threads: usize,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Repair the duplicates journal if a run was cut off, then list what
+    /// is set aside (`DuplicatesListed`).
+    DedupeList {
+        music_dir: String,
+        dir: std::path::PathBuf,
+    },
+    /// Set aside every extra of `songs`, then reread the library
+    /// (`DuplicatesMoved`). `playlists` comes back with the kept copies in
+    /// the extras' places. `cancel` stops it between songs.
+    DedupeSetAside {
+        songs: Vec<zytunes::dedupe::Song>,
+        playlists: zytunes::playlist_store::PlaylistStore,
+        music_dir: String,
+        dir: std::path::PathBuf,
+        fingerprint: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Put set-aside entries back (`DuplicatesMoved`).
+    DedupeRestore {
+        ids: Vec<u64>,
+        playlists: zytunes::playlist_store::PlaylistStore,
+        music_dir: String,
+        dir: std::path::PathBuf,
+        fingerprint: bool,
+    },
     /// Load album art in the background, reading embedded pictures from any
     /// supported tag format (MP3 / FLAC / ALAC / OGG / WMA). Results are
     /// cached per-album on disk so repeat lookups don't re-parse the file.
@@ -768,6 +904,27 @@ pub struct StorageInfo {
 
 /// Events sent from the background worker back to the TUI.
 pub enum BgEvent {
+    DuplicatesProgress {
+        gen: u64,
+        done: usize,
+        total: usize,
+    },
+    /// `Ok(None)` when the comparing was cancelled.
+    DuplicatesFound {
+        gen: u64,
+        report: Result<Option<zytunes::dedupe::Report>, String>,
+    },
+    /// What is set aside, and whether a cut-off run was repaired (the
+    /// library then needs a full scan).
+    DuplicatesListed(Result<(Vec<zytunes::dedupe::SetAside>, bool), String>),
+    DuplicatesMoveProgress {
+        done: usize,
+    },
+    /// `Err`: nothing moved.
+    DuplicatesMoved {
+        restoring: bool,
+        result: Result<Box<DedupeDone>, String>,
+    },
     LibraryLoaded(Result<Box<dyn zytunes::library::MusicLibrary + Send>, String>),
     LibraryScanProgress(zytunes::dirlib::ScanProgress),
     /// Chromaprint ids computed after [`BgEvent::LibraryLoaded`]. Each pair
@@ -1718,6 +1875,72 @@ pub fn spawn(event_tx: mpsc::Sender<BgEvent>, mp3_quality: Mp3Quality) -> mpsc::
                     } else {
                         let _ = event_tx.send(BgEvent::Error("No active session".into()));
                     }
+                }
+                BgCommand::FindDuplicates {
+                    gen,
+                    tracks,
+                    threads,
+                    cancel,
+                } => spawn_find_duplicates(gen, tracks, threads, cancel, &event_tx),
+                BgCommand::DedupeList { music_dir, dir } => {
+                    let store = dedupe_store(dir, &music_dir, &event_tx);
+                    let listed = store
+                        .recover()
+                        .and_then(|recovered| Ok((store.list()?, recovered)));
+                    let _ = event_tx.send(BgEvent::DuplicatesListed(listed));
+                }
+                BgCommand::DedupeSetAside {
+                    songs,
+                    mut playlists,
+                    music_dir,
+                    dir,
+                    fingerprint,
+                    cancel,
+                } => {
+                    let store = dedupe_store(dir, &music_dir, &event_tx);
+                    let progress_tx = event_tx.clone();
+                    let result = store.set_aside(&songs, &mut playlists, &mut |done, _| {
+                        let _ = progress_tx.send(BgEvent::DuplicatesMoveProgress { done });
+                        if cancel.load(Ordering::Relaxed) {
+                            std::ops::ControlFlow::Break(())
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    });
+                    let result = finish_dedupe(
+                        &store,
+                        result,
+                        playlists,
+                        &music_dir,
+                        fingerprint,
+                        &event_tx,
+                    );
+                    let _ = event_tx.send(BgEvent::DuplicatesMoved {
+                        restoring: false,
+                        result,
+                    });
+                }
+                BgCommand::DedupeRestore {
+                    ids,
+                    mut playlists,
+                    music_dir,
+                    dir,
+                    fingerprint,
+                } => {
+                    let store = dedupe_store(dir, &music_dir, &event_tx);
+                    let result = store.restore(&ids, &mut playlists);
+                    let result = finish_dedupe(
+                        &store,
+                        result,
+                        playlists,
+                        &music_dir,
+                        fingerprint,
+                        &event_tx,
+                    );
+                    let _ = event_tx.send(BgEvent::DuplicatesMoved {
+                        restoring: true,
+                        result,
+                    });
                 }
                 BgCommand::DumpDevice { dest } => {
                     if let Some(ref mut s) = session {

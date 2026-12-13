@@ -12,7 +12,9 @@ mod find;
 mod journal;
 mod store;
 
-pub use find::{find_duplicates, Doubt, Extra, Report, Scope, Song, SongFile, Unlike};
+pub use find::{
+    find_duplicates, may_hold_copies, Doubt, Extra, Report, Scope, Song, SongFile, Unlike,
+};
 pub use journal::SetAside;
 pub use store::{resolve_dir, Outcome, Store};
 

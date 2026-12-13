@@ -89,6 +89,9 @@ pub enum Doubt {
     TitlesDiffer,
     /// Two lossy codecs whose bitrates do not settle which sounds better.
     HardToRank,
+    /// The user picked another copy to keep, and this one was compared
+    /// with the copy first picked, not with it.
+    KeptByHand,
 }
 
 impl fmt::Display for Doubt {
@@ -116,6 +119,7 @@ impl fmt::Display for Doubt {
             }
             Doubt::TitlesDiffer => write!(f, "same audio under another title"),
             Doubt::HardToRank => write!(f, "bitrates do not say which sounds better"),
+            Doubt::KeptByHand => write!(f, "you chose the copy to keep; tick to confirm"),
         }
     }
 }
@@ -134,6 +138,43 @@ pub struct Extra {
 impl Extra {
     pub fn is_certain(&self) -> bool {
         self.doubts.is_empty()
+    }
+}
+
+impl Song {
+    /// Keep the extra at `index` instead; the copy kept until now takes
+    /// its place. That pair was compared, so what was found about it
+    /// stands (a ranking doubt does not: the user has ranked them). The
+    /// other extras were compared with the old keeper, not this one.
+    pub fn keep_instead(&mut self, index: usize) {
+        let Some(chosen) = self.extras.get_mut(index) else {
+            return;
+        };
+        std::mem::swap(&mut self.keep, &mut chosen.copy);
+        let compared = chosen.doubts.iter().all(|d| *d != Doubt::KeptByHand);
+        for (i, extra) in self.extras.iter_mut().enumerate() {
+            if i == index && compared {
+                extra
+                    .doubts
+                    .retain(|d| !matches!(d, Doubt::HardToRank | Doubt::KeptIsDamaged));
+                for doubt in &mut extra.doubts {
+                    if let Doubt::TrackNumbersDiffer(a, b) = doubt {
+                        std::mem::swap(a, b);
+                    }
+                    if let Doubt::LengthsDiffer { kept_ms, extra_ms } = doubt {
+                        std::mem::swap(kept_ms, extra_ms);
+                    }
+                }
+            } else {
+                extra.similarity = None;
+                extra.doubts = vec![Doubt::KeptByHand];
+            }
+            extra.kept_lacks = lacking(&self.keep, &extra.copy);
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.keep.track.name
     }
 }
 
@@ -245,6 +286,22 @@ fn candidate_sets(mut album: Vec<&Track>) -> Vec<Vec<&Track>> {
     }
     sets.retain(|set| set.len() > 1);
     sets
+}
+
+/// Whether the tags of `tracks` suggest any album holds a song twice. Only
+/// looks at tags, so it is quick enough to run over a library to find the
+/// artists worth comparing.
+pub fn may_hold_copies<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> bool {
+    let mut albums: BTreeMap<String, Vec<&Track>> = BTreeMap::new();
+    for track in tracks.into_iter().filter(|t| t.location.is_some()) {
+        albums.entry(fold(&track.album)).or_default().push(track);
+    }
+    albums.values().any(|album| {
+        album
+            .iter()
+            .enumerate()
+            .any(|(i, a)| album[i + 1..].iter().any(|b| may_be_copies(a, b)))
+    })
 }
 
 /// Whether `location` is a file not met before. A hard link or symlink to
@@ -910,6 +967,23 @@ mod tests {
     }
 
     #[test]
+    fn may_hold_copies_looks_within_each_album() {
+        let t = |album: &str, title: &str, n: u32| Track {
+            album: album.into(),
+            location: Some(format!("/m/{album}/{n}")),
+            ..track(Path::new("/m"), title, n)
+        };
+        assert!(!may_hold_copies(&[t("A", "One", 1), t("A", "Two", 2)]));
+        assert!(!may_hold_copies(&[t("A", "One", 1), t("B", "One", 1)]));
+        assert!(may_hold_copies(&[
+            t("A", "One", 1),
+            t("B", "x", 3),
+            t("a", "one", 4)
+        ]));
+        assert!(may_hold_copies(&[t("A", "One", 1), t("A", "One (2)", 1)]));
+    }
+
+    #[test]
     fn scope_matches_part_of_a_name() {
         let scope = Scope {
             artists: vec!["petty".into()],
@@ -923,6 +997,56 @@ mod tests {
         assert!(scope.includes(&t));
         t.album = "Wildflowers".into();
         assert!(!scope.includes(&t));
+    }
+
+    #[test]
+    fn keeping_another_copy_keeps_what_was_found_about_that_pair() {
+        let file = |name: &str| SongFile {
+            track: track(Path::new(name), "Song", 1),
+            path: name.into(),
+            stamp: FileFingerprint {
+                mtime_secs: 0,
+                size: 0,
+            },
+            audio: None,
+            has_art: false,
+        };
+        let extra = |name: &str, doubts| Extra {
+            copy: file(name),
+            similarity: None,
+            doubts,
+            kept_lacks: vec![],
+        };
+        let mut song = Song {
+            keep: file("aac"),
+            extras: vec![
+                extra("mp3", vec![]),
+                extra(
+                    "alac",
+                    vec![
+                        Doubt::LengthsDiffer {
+                            kept_ms: 2,
+                            extra_ms: 1,
+                        },
+                        Doubt::HardToRank,
+                    ],
+                ),
+            ],
+        };
+        song.keep_instead(1);
+        assert_eq!(song.keep.path, Path::new("alac"));
+        assert_eq!(song.extras[1].copy.path, Path::new("aac"));
+        assert_eq!(
+            song.extras[1].doubts,
+            [Doubt::LengthsDiffer {
+                kept_ms: 1,
+                extra_ms: 2
+            }]
+        );
+        assert_eq!(song.extras[0].doubts, [Doubt::KeptByHand]);
+        // mp3 was never compared with alac, so it is not vouched for now.
+        song.keep_instead(0);
+        assert_eq!(song.extras[0].doubts, [Doubt::KeptByHand]);
     }
 
     #[test]

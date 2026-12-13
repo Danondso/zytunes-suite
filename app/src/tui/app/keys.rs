@@ -94,6 +94,10 @@ const MODALS: &[Modal] = &[
         handle: |a, k, _| a.handle_help_key(k),
     },
     Modal {
+        open: |a| a.dedupe.is_some(),
+        handle: |a, k, tx| a.handle_dedupe_key(k, tx),
+    },
+    Modal {
         open: |a| a.tag_manager.is_some(),
         handle: |a, k, tx| {
             a.handle_tag_manager_key(k, tx);
@@ -804,6 +808,9 @@ impl App {
             }
             KeyCode::Char('U') if self.browse_mode == BrowseMode::Device => {
                 self.dedupe_device(cmd_tx);
+            }
+            KeyCode::Char('U') if self.may_open_dedupe() => {
+                self.open_dedupe(cmd_tx);
             }
             KeyCode::Char('B') if self.browse_mode == BrowseMode::Device => {
                 self.request_device_dump();
