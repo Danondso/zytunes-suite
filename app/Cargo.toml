@@ -23,7 +23,7 @@ id3 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 lofty = "0.25"
 mp3lame-encoder = "0.2"
-rodio = { version = "0.22", default-features = true, features = [
+rodio = { version = "0.23", default-features = true, features = [
     "symphonia-aac", "symphonia-isomp4", "symphonia-alac",
     "symphonia-flac", "symphonia-vorbis", "symphonia-wav", "symphonia-mp3",
 ] }
