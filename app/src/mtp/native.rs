@@ -2413,9 +2413,6 @@ fn plain_mtp_forced() -> bool {
         .unwrap_or(false)
 }
 
-/// Sanitise a tag value into a filesystem-safe folder name for the plain-MTP
-/// path. Strips characters FAT/MTP responders dislike, collapses whitespace,
-/// trims to a sane length, and never returns an empty string.
 /// A `.zpl` playlist body: the Zune's own format (WPL's SMIL with a
 /// `<?zpl version="2.0"?>` processing instruction), UTF-8, one `<media>` per
 /// `(artist, album, title)`. `src` is left empty: the homebrew shell matches
@@ -2455,6 +2452,9 @@ fn zpl_body(name: &str, track_keys: &[(String, String, String)]) -> String {
     out
 }
 
+/// Sanitise a tag value into a filesystem-safe folder name for the plain-MTP
+/// path. Strips characters FAT/MTP responders dislike, collapses whitespace,
+/// trims to a sane length, and never returns an empty string.
 fn sanitize_folder_name(name: &str) -> String {
     let mut out: String = name
         .chars()
