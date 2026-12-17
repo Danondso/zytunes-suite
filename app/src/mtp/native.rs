@@ -53,6 +53,11 @@ const ASSOCIATION_FORMAT: u16 = 0x3001;
 /// the trusted path's `find_library_roots`). Plain-MTP imports nest under it so
 /// the host-side device view enumerates them.
 const MUSIC_ROOT_FOLDER: &str = "Music";
+/// Root folder plain-MTP playlist pushes land in. The homebrew shell lists
+/// `.zpl` files wherever they are, but one folder keeps re-syncs findable.
+const PLAYLISTS_FOLDER: &str = "Playlists";
+/// MTP `Undefined` object format: a plain file the device stores as-is.
+const FORMAT_UNDEFINED: u16 = 0x3000;
 const FORMAT_MP3: u16 = 0x3009;
 const FORMAT_WMA: u16 = 0xB901;
 const FORMAT_AAC: u16 = 0xB903;
@@ -1727,6 +1732,9 @@ impl DeviceSession for NativeSession {
         if trimmed.is_empty() {
             return Err("Playlist name cannot be empty".into());
         }
+        if self.plain {
+            return self.import_playlist_plain(trimmed, track_keys);
+        }
 
         // Step 0: capability check — log-only, firmware-gated.
         self.log_playlist_prop_support();
@@ -1778,6 +1786,65 @@ impl DeviceSession for NativeSession {
 }
 
 impl NativeSession {
+    /// Plain-MTP playlist push (v1.0 firmware running the homebrew shell).
+    /// The shell reads playlists as `.zpl` files on its drive, not as MTP
+    /// playlist objects, and plain mode can't issue `SendObjectPropList`
+    /// anyway. So write a real `.zpl` into the root `Playlists` folder with
+    /// `SendObjectInfo` + `SendObject`, one `<media>` per track carrying the
+    /// title, artist and album the shell matches on. A file of the same name
+    /// is deleted first, since an MTP object can't be overwritten.
+    ///
+    /// Entries aren't resolved against the device: the shell matches them
+    /// when it scans and keeps any it can't, so `resolved` is every entry
+    /// written and `skipped` is 0.
+    fn import_playlist_plain(
+        &mut self,
+        name: &str,
+        track_keys: &[(String, String, String)],
+    ) -> Result<super::PlaylistImportSummary, DeviceError> {
+        let filename = format!("{}.zpl", sanitize_folder_name(name));
+        let body = zpl_body(name, track_keys);
+        let folder = self.find_or_create_folder_plain(MTP_ROOT, PLAYLISTS_FOLDER)?;
+
+        let mut replaced = false;
+        if let Ok(handles) = self.session.get_object_handles(self.storage_id, folder) {
+            for h in handles {
+                let Ok(info) = self.session.get_object_info(h) else {
+                    continue;
+                };
+                if info.object_format != ASSOCIATION_FORMAT
+                    && info.filename.eq_ignore_ascii_case(&filename)
+                {
+                    self.session.delete_object(h).mtp_err()?;
+                    replaced = true;
+                }
+            }
+        }
+
+        self.log_msg(&format!(
+            "Writing playlist (plain MTP): {filename}, {} tracks",
+            track_keys.len()
+        ));
+        let dataset = zune_mtp::build_object_info(
+            self.storage_id,
+            FORMAT_UNDEFINED,
+            body.len() as u32,
+            folder,
+            0,
+            &filename,
+        );
+        self.session
+            .send_object_info(self.storage_id, folder, &dataset)
+            .mtp_err()?;
+        self.session.send_object(body.as_bytes()).mtp_err()?;
+
+        Ok(super::PlaylistImportSummary {
+            resolved: track_keys.len(),
+            skipped: 0,
+            replaced,
+        })
+    }
+
     /// Diagnostic-only probe of the playlist (0xBA05) props the device
     /// advertises. Never fails the import — it only logs.
     ///
@@ -2346,6 +2413,45 @@ fn plain_mtp_forced() -> bool {
         .unwrap_or(false)
 }
 
+/// A `.zpl` playlist body: the Zune's own format (WPL's SMIL with a
+/// `<?zpl version="2.0"?>` processing instruction), UTF-8, one `<media>` per
+/// `(artist, album, title)`. `src` is left empty: the homebrew shell matches
+/// entries by title, artist and album, and host paths mean nothing on the
+/// device.
+fn zpl_body(name: &str, track_keys: &[(String, String, String)]) -> String {
+    fn esc(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    let mut out = String::from("<?zpl version=\"2.0\"?>\r\n<smil>\r\n<head>\r\n");
+    out.push_str("<meta name=\"Generator\" content=\"zytunes\"/>\r\n");
+    out.push_str(&format!(
+        "<meta name=\"ItemCount\" content=\"{}\"/>\r\n<title>{}</title>\r\n</head>\r\n<body>\r\n<seq>\r\n",
+        track_keys.len(),
+        esc(name)
+    ));
+    for (artist, album, title) in track_keys {
+        out.push_str(&format!(
+            "<media src=\"\" albumTitle=\"{}\" trackTitle=\"{}\" trackArtist=\"{}\"/>\r\n",
+            esc(album),
+            esc(title),
+            esc(artist)
+        ));
+    }
+    out.push_str("</seq>\r\n</body>\r\n</smil>\r\n");
+    out
+}
+
 /// Sanitise a tag value into a filesystem-safe folder name for the plain-MTP
 /// path. Strips characters FAT/MTP responders dislike, collapses whitespace,
 /// trims to a sane length, and never returns an empty string.
@@ -2849,6 +2955,47 @@ mod tests {
             false,
             Some("01.04.00485.00-00425")
         ));
+    }
+
+    #[test]
+    fn zpl_body_is_the_shells_format_escaped_in_order() {
+        let tracks = vec![
+            (
+                "AC/DC".to_string(),
+                "If You Want Blood".to_string(),
+                "Riff Raff".to_string(),
+            ),
+            (
+                "Simon & Garfunkel".to_string(),
+                "Bookends <1968>".to_string(),
+                "\"Mrs. Robinson\"".to_string(),
+            ),
+            (
+                "Björk".to_string(),
+                "Post".to_string(),
+                "It's Oh So Quiet".to_string(),
+            ),
+        ];
+        let body = zpl_body("Road & Trip", &tracks);
+        assert!(body.starts_with("<?zpl version=\"2.0\"?>\r\n<smil>"));
+        assert!(body.contains("<meta name=\"ItemCount\" content=\"3\"/>"));
+        assert!(body.contains("<title>Road &amp; Trip</title>"));
+        // the attributes the homebrew shell matches on, XML-escaped, UTF-8 kept
+        assert!(body.contains("albumTitle=\"Bookends &lt;1968&gt;\" trackTitle=\"&quot;Mrs. Robinson&quot;\" trackArtist=\"Simon &amp; Garfunkel\""));
+        assert!(body.contains("trackTitle=\"It&apos;s Oh So Quiet\" trackArtist=\"Björk\""));
+        // playlist order is file order
+        let riff = body.find("Riff Raff").unwrap();
+        let mrs = body.find("Mrs. Robinson").unwrap();
+        assert!(riff < mrs);
+        assert_eq!(body.matches("<media ").count(), 3);
+        assert!(body.ends_with("</seq>\r\n</body>\r\n</smil>\r\n"));
+    }
+
+    #[test]
+    fn zpl_body_empty_playlist_is_still_valid() {
+        let body = zpl_body("Empty", &[]);
+        assert!(body.contains("<meta name=\"ItemCount\" content=\"0\"/>"));
+        assert!(!body.contains("<media"));
     }
 
     #[test]
